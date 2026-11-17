@@ -8,31 +8,9 @@ import time
 import threading
 from typing import Dict, Any, Optional, Tuple
 from backend.channels.base import BaseChannel, strip_system_tags, unique_attachment_path
+from backend.channels.text_utils import sanitize_filename as _sanitize_filename, human_size as _human_size
 
 _logger = logging.getLogger(__name__)
-
-
-def _sanitize_filename(name: str) -> str:
-    """Sanitize a filename to a safe ASCII slug, max 120 chars."""
-    if not name:
-        return 'file'
-    cleaned = re.sub(r'[^A-Za-z0-9._-]', '_', name)[:120]
-    return cleaned or 'file'
-
-
-def _human_size(size_bytes: Optional[int]) -> str:
-    """Render a byte count as a human-friendly string."""
-    if size_bytes is None or size_bytes < 0:
-        return '0B'
-    units = ['B', 'KB', 'MB', 'GB']
-    n = float(size_bytes)
-    for unit in units:
-        if n < 1024 or unit == units[-1]:
-            if unit == 'B':
-                return f"{int(n)}{unit}"
-            return f"{n:.1f}{unit}"
-        n /= 1024
-    return f"{int(size_bytes)}B"
 
 
 _TG_FILE_TYPE_DEFAULT_MIME = {
@@ -435,6 +413,14 @@ def _ask_user_view(question_id: str, prompt: dict):
     return '\n'.join(lines), InlineKeyboardMarkup(rows)
 
 
+def _actions_keyboard(actions: list):
+    """Inline keyboard for channel actions: up to three buttons per row."""
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from backend.channel_actions import encode_action
+    buttons = [InlineKeyboardButton(a['label'], callback_data=encode_action(a)) for a in actions]
+    return InlineKeyboardMarkup([buttons[i:i + 3] for i in range(0, len(buttons), 3)])
+
+
 def _ask_user_summary(answers: list) -> str:
     return 'Answered:\n' + '\n'.join(f"{a['header']}: {a['answer']}" for a in answers)
 
@@ -831,11 +817,41 @@ class TelegramChannel(BaseChannel):
             await _edit_query_text(
                 query, 'This question is no longer open.' if error else _ask_user_summary(pending.answers))
 
+        async def handle_channel_action_callback(query, raw):
+            import asyncio
+            from backend.channel_actions import (
+                UNAVAILABLE_TEXT, decode_action, dispatch_channel_action,
+            )
+            decoded = decode_action(raw)
+            if decoded is None:
+                await query.answer()
+                return
+            namespace, payload = decoded
+            message = query.message
+            action_context = {
+                'channel_type': 'telegram',
+                'channel_id': channel_id,
+                'agent_id': agent_id,
+                'external_user_id': str(message.chat_id) if message else '',
+                'actor_id': str(query.from_user.id) if query.from_user else '',
+                'source': 'button',
+            }
+            ack = await asyncio.to_thread(dispatch_channel_action, namespace, payload, action_context)
+            await query.answer()
+            if not ack or message is None:
+                return
+            original = message.text or ''
+            text = ack if ack == UNAVAILABLE_TEXT and not original else f"{original}\n\n{ack}"
+            await _edit_query_text(query, text)
+
         async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             query = update.callback_query
             raw = query.data or ''
             if raw.startswith('aq:'):
                 await handle_ask_user_callback(query, raw)
+                return
+            if raw.startswith('act:'):
+                await handle_channel_action_callback(query, raw)
                 return
             await query.answer()
             parts = raw.split(':', 1)
@@ -1094,10 +1110,48 @@ class TelegramChannel(BaseChannel):
 
     def _do_send(self, external_user_id: str, text: str):
         if not self._app:
-            return
+            raise RuntimeError('the Telegram bot is not connected')
         text = _strip_markdown(text)
         for chunk in _split_message(text):
             self._run_async(self._app.bot.send_message(chat_id=external_user_id, text=chunk))
+        from backend.event_stream import event_stream
+        event_stream.emit('message_sent', {
+            'channel_type': 'telegram',
+            'channel_id': self.channel_id,
+            'external_user_id': external_user_id,
+            'message': text,
+        })
+
+    def send_message_with_actions(self, external_user_id: str, text: str,
+                                  actions: list, session_id: str = None):
+        """Send a message with actions as an inline keyboard on its last chunk."""
+        from backend.channel_actions import normalize_actions
+        actions = normalize_actions(actions)
+        if not actions:
+            self.send_message(external_user_id, text, session_id=session_id)
+            return
+        if not self._app:
+            self._store_send_error(external_user_id, 'the Telegram bot is not connected')
+            return
+        with self._buf_lock:
+            pending = self._buf.pop(external_user_id, None)
+            old = self._buf_timers.pop(external_user_id, None)
+            if old:
+                old.cancel()
+        if pending:
+            text = pending + "\n\n" + text
+        text = _strip_markdown(text)
+        chunks = _split_message(text)
+        keyboard = _actions_keyboard(actions)
+        try:
+            for i, chunk in enumerate(chunks):
+                markup = keyboard if i == len(chunks) - 1 else None
+                self._run_async(self._app.bot.send_message(
+                    chat_id=external_user_id, text=chunk, reply_markup=markup))
+            self._last_sent[external_user_id] = time.time()
+        except Exception as e:
+            self._store_send_failure(external_user_id, e)
+            return
         from backend.event_stream import event_stream
         event_stream.emit('message_sent', {
             'channel_type': 'telegram',

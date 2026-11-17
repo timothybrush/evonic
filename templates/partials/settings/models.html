@@ -302,18 +302,51 @@
                 <input
                     type="text"
                     id="model-base-url"
-                    readonly
-                    class="w-full border border-gray-200 dark:border-gray-600 rounded-lg px-3 py-2 text-sm bg-gray-50 dark:bg-gray-700 dark:text-gray-300"
-                    value="Inherited from provider"
+                    placeholder="Inherited from provider"
+                    autocomplete="off"
+                    class="w-full border border-gray-200 dark:border-gray-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-300 focus:border-indigo-400 dark:bg-gray-700 dark:text-gray-100"
                 />
+                <p class="text-xs text-gray-400 dark:text-gray-500 mt-1">
+                    Optional override for this model. Leave empty to use the
+                    provider's connection source.
+                </p>
+                <button
+                    type="button"
+                    data-decision-only
+                    onclick="settingsModels.testDecisionForm(this)"
+                    class="hidden mt-2 px-3 py-1.5 text-sm border border-gray-200 dark:border-gray-600 rounded-lg text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700 disabled:opacity-50"
+                >
+                    Test connection
+                </button>
             </div>
 
+
+            <div class="mb-4 hidden" id="model-registry-id-group">
+                <label
+                    class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
+                    for="model-registry-id"
+                    >Registry ID</label
+                >
+                <input
+                    type="text"
+                    id="model-registry-id"
+                    readonly
+                    class="w-full border border-gray-200 dark:border-gray-600 rounded-lg px-3 py-2 text-sm font-mono bg-gray-50 dark:bg-gray-800 text-gray-600 dark:text-gray-300 focus:outline-none"
+                />
+                <p class="text-xs text-gray-400 dark:text-gray-500 mt-1">
+                    Primary key in the model registry. It is generated once as
+                    <span class="font-mono">provider/model_name</span> when the
+                    model is created and never changes, so a renamed model keeps
+                    its original id. Decision profiles, DMSS settings and
+                    Decision Activity entries refer to models by this id.
+                </p>
+            </div>
 
             <div class="mb-4">
                 <label
                     class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
                     for="model-name-param"
-                    >Model ID *</label
+                    >Upstream Model ID *</label
                 >
                 <input
                     type="text"
@@ -326,7 +359,9 @@
                     id="model-id-hint"
                     class="text-xs text-gray-400 dark:text-gray-500 mt-1"
                 >
-                    The exact ID format depends on the provider. Browse the
+                    The identifier sent to the provider (the model's
+                    <span class="font-mono">model_name</span>), not the registry
+                    id. The exact format depends on the provider. Browse the
                     catalog at
                     <a
                         href="https://models.dev/"
@@ -453,6 +488,29 @@
                     value="0"
                     min="0"
                 />
+            </div>
+
+            <div class="mb-4" data-llm-only>
+                <label
+                    class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1"
+                    for="model-reasoning-effort"
+                    >Reasoning Effort</label
+                >
+                <select
+                    id="model-reasoning-effort"
+                    class="w-full border border-gray-200 dark:border-gray-600 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-300 focus:border-indigo-400 dark:bg-gray-700 dark:text-gray-100"
+                >
+                    <option value="">Provider default</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="max">max</option>
+                </select>
+                <p class="text-xs text-gray-400 dark:text-gray-500 mt-1">
+                    Sent as <code>reasoning_effort</code> to OpenAI-compatible
+                    providers (e.g. DeepSeek: low / high / max). Leave on
+                    &ldquo;Provider default&rdquo; to omit it.
+                </p>
             </div>
 
             <div class="mb-4">

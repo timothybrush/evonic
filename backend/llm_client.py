@@ -6,8 +6,11 @@ including standard XML thinking tags, Gemma 4, and Qwen formats.
 
 """
 
+import contextvars
 import json
 import re
+import socket
+import threading
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -18,6 +21,10 @@ import config
 from backend.normalizer import normalize_llm_text
 from evaluator.api_logger import log_api_call
 from evaluator.gemma4_parser import is_gemma4_format, strip_gemma4_thinking
+
+# Read timeout (seconds between bytes, not total) when a model sets none, so a
+# stalled provider cannot hang an agent thread forever.
+DEFAULT_READ_TIMEOUT = 900
 
 # ── Centralized error formatting ──────────────────────────────────────────────
 
@@ -281,6 +288,40 @@ def _convert_multimodal_to_claude(messages: List[Dict[str, Any]]) -> List[Dict[s
     return result
 
 
+# Set by the agent loop (inside the worker thread running the call) so a /stop
+# can sever a streaming request instead of letting the provider keep generating.
+llm_cancel_event: "contextvars.ContextVar[Optional[threading.Event]]" = contextvars.ContextVar(
+    "llm_cancel_event", default=None)
+
+
+def _abort_stream_on_cancel(response: Any, cancel_event: threading.Event,
+                            finished: threading.Event) -> None:
+    """Block until cancelled or ``finished``; on cancel, drop the connection.
+
+    ``response.close()`` alone does not wake a thread blocked in ``recv``, so the
+    underlying socket is shut down first (best effort across urllib3 versions).
+    """
+    while not finished.is_set():
+        if cancel_event.wait(0.1):
+            if finished.is_set():
+                return
+            raw = getattr(response, "raw", None)
+            for path in (("_connection", "sock"), ("_fp", "fp", "raw", "_sock")):
+                try:
+                    obj = raw
+                    for attr in path:
+                        obj = getattr(obj, attr)
+                    obj.shutdown(socket.SHUT_RDWR)
+                    break
+                except Exception:
+                    continue
+            try:
+                response.close()
+            except Exception:
+                pass
+            return
+
+
 def _iter_sse_lines(response: Any):
     """Yield raw lines from a streamed response as soon as they arrive.
 
@@ -422,6 +463,16 @@ def _consume_openai_stream(
     return result
 
 
+def _stopped_result(duration_ms: int) -> Dict[str, Any]:
+    return {
+        "response": {"error": "Request cancelled by user"},
+        "duration_ms": duration_ms,
+        "success": False,
+        "error_type": "stopped",
+        "error_detail": "cancelled by /stop",
+    }
+
+
 class LLMClient:
     """Client for OpenAI-compatible LLM chat completion APIs.
 
@@ -454,6 +505,10 @@ class LLMClient:
         # template switches (llama.cpp/vLLM: {"enable_thinking": false}).
         # Only merged into OpenAI-format payloads — see _chat_completion_once.
         self.chat_template_kwargs = None
+        # Opt-in reasoning effort for OpenAI-compatible providers that accept it
+        # (e.g. DeepSeek: "low" | "high" | "max"). None keeps the provider default
+        # by omitting the key entirely.
+        self.reasoning_effort = None
         self._model_api_key_override = False
         if model_config:
             self._model_api_key_override = bool(model_config.get("api_key"))
@@ -474,6 +529,7 @@ class LLMClient:
             self.api_format = model_config.get("api_format", "openai")
             self.adapter_key = model_config.get("adapter_key")
             self.chat_template_kwargs = model_config.get("chat_template_kwargs")
+            self.reasoning_effort = model_config.get("reasoning_effort") or None
         else:
             try:
                 from models.db import db
@@ -493,6 +549,7 @@ class LLMClient:
                     self.temperature = dm.get("temperature")
                     self.api_format = dm.get("api_format", "openai")
                     self.adapter_key = dm.get("adapter_key")
+                    self.reasoning_effort = dm.get("reasoning_effort") or None
                 else:
                     self.base_url = None
                     self.api_key = None
@@ -846,7 +903,8 @@ class LLMClient:
             tool_choice=tool_choice,
             stream_callback=stream_callback,
         )
-        if result.get("success") or not self._allow_fallback:
+        if (result.get("success") or not self._allow_fallback
+                or result.get("error_type") == "stopped"):
             return result
 
         fallback = self._get_fallback_client()
@@ -1158,6 +1216,12 @@ class LLMClient:
             # Anthropic and Ollama have their own protocols and never see it.
             if getattr(self, "chat_template_kwargs", None):
                 payload["chat_template_kwargs"] = dict(self.chat_template_kwargs)
+            # Opt-in only (model_config["reasoning_effort"]). OpenAI-compatible
+            # providers such as DeepSeek accept "low"/"medium"/"high"/"max";
+            # an unset value omits the key so the provider default applies.
+            # Anthropic and Ollama use their own protocols and never see it.
+            if getattr(self, "reasoning_effort", None):
+                payload["reasoning_effort"] = self.reasoning_effort
 
         if is_anthropic:
             from backend.provider.claude_code import auth_headers
@@ -1180,6 +1244,7 @@ class LLMClient:
         except Exception:
             max_retries = self.max_retries if self.max_retries is not None else 5
         last_error_result = None
+        read_timeout = self.timeout or DEFAULT_READ_TIMEOUT
 
         for attempt in range(1 + max_retries):
             try:
@@ -1190,7 +1255,7 @@ class LLMClient:
                     except Exception:
                         pass
                 response = requests.post(
-                    url, json=payload, headers=headers, timeout=(10, self.timeout),
+                    url, json=payload, headers=headers, timeout=(10, read_timeout),
                     stream=use_stream,
                 )
                 if use_stream and response.status_code in (400, 422):
@@ -1200,7 +1265,7 @@ class LLMClient:
                     payload["stream"] = False
                     payload.pop("stream_options", None)
                     response = requests.post(
-                        url, json=payload, headers=headers, timeout=(10, self.timeout)
+                        url, json=payload, headers=headers, timeout=(10, read_timeout)
                     )
                 duration_ms = int((time.time() - start_time) * 1000)
 
@@ -1264,7 +1329,23 @@ class LLMClient:
                     }
 
                 if use_stream and "text/event-stream" in (response.headers.get("Content-Type") or "").lower():
-                    result = _consume_openai_stream(response, stream_callback)
+                    _cancel = llm_cancel_event.get()
+                    _finished = threading.Event()
+                    if _cancel is not None:
+                        threading.Thread(
+                            target=_abort_stream_on_cancel,
+                            args=(response, _cancel, _finished), daemon=True,
+                        ).start()
+                    try:
+                        result = _consume_openai_stream(response, stream_callback)
+                    except Exception:
+                        if _cancel is not None and _cancel.is_set():
+                            return _stopped_result(int((time.time() - start_time) * 1000))
+                        raise
+                    finally:
+                        _finished.set()
+                    if _cancel is not None and _cancel.is_set():
+                        return _stopped_result(int((time.time() - start_time) * 1000))
                     duration_ms = int((time.time() - start_time) * 1000)
                 else:
                     result = response.json()
@@ -1534,7 +1615,7 @@ class LLMClient:
                     messages,
                     None,
                     elapsed_ms,
-                    error=f"[attempt {attempt + 1}/{1 + max_retries}] Timeout after {self.timeout}s",
+                    error=f"[attempt {attempt + 1}/{1 + max_retries}] Timeout after {read_timeout}s",
                     log_file=log_file,
                 )
                 last_error_result = {
@@ -1542,7 +1623,7 @@ class LLMClient:
                     "duration_ms": elapsed_ms,
                     "success": False,
                     "error_type": "request_timeout",
-                    "error_detail": f"HTTP request timed out after {self.timeout} seconds.",
+                    "error_detail": f"HTTP request timed out after {read_timeout} seconds.",
                 }
                 if attempt < max_retries:
                     time.sleep(min(2 ** (attempt + 1), 60))

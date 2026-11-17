@@ -5,7 +5,7 @@ from typing import Any, Dict, List
 import requests
 from flask import Blueprint, jsonify, request
 
-from backend.tools.lib.model_routing_contracts import ContractValidationError, parse_capabilities
+from backend.tools.lib.model_routing_contracts import AdapterKey, ContractValidationError, parse_capabilities
 from models.db import db
 from models.mixins.models import LEGACY_MODEL_TYPES, MODEL_TYPES, normalize_model_type
 
@@ -27,6 +27,47 @@ def _sanitize_models(models: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     for m in models:
         _sanitize_model(m)
     return models
+
+
+_REASONING_EFFORT_VALUES = ("low", "medium", "high", "max")
+
+
+def _normalize_reasoning_effort(data: Dict[str, Any]):
+    """Normalize the optional per-model reasoning effort in place.
+
+    An absent key leaves the stored value alone. Empty (or explicit null)
+    clears it, so the provider's own default applies again. Returns an error
+    message, or None when the value is acceptable.
+    """
+    if "reasoning_effort" not in data:
+        return None
+    value = data["reasoning_effort"]
+    if value is None:
+        data["reasoning_effort"] = None
+        return None
+    value = str(value).strip().lower()
+    if not value:
+        data["reasoning_effort"] = None
+        return None
+    if value not in _REASONING_EFFORT_VALUES:
+        return f"reasoning_effort must be one of: {', '.join(_REASONING_EFFORT_VALUES)}"
+    data["reasoning_effort"] = value
+    return None
+
+
+def _normalize_base_url(data: Dict[str, Any]):
+    """Normalize the optional per-model connection source in place.
+
+    Empty clears the override (the model inherits its provider's endpoint).
+    Returns an error message, or None when the value is acceptable.
+    """
+    if "base_url" not in data:
+        return None
+    value = str(data["base_url"] or "").strip().rstrip("/")
+    if value and not value.lower().startswith(("http://", "https://")):
+        return "connection source must start with http:// or https://"
+    data["base_url"] = value or None
+    return None
 
 
 @models_bp.route("/api/models", methods=["GET"])
@@ -68,8 +109,11 @@ def api_create_model():
         return jsonify({"success": False, "error": f"type must be one of: {', '.join(MODEL_TYPES)}"}), 400
     data["type"] = normalize_model_type(data["type"])
 
-    if "base_url" in data or "api_key" in data:
-        return jsonify({"success": False, "error": "new models must inherit endpoint and credentials from their provider"}), 400
+    if "api_key" in data:
+        return jsonify({"success": False, "error": "new models must inherit credentials from their provider"}), 400
+    error = _normalize_base_url(data) or _normalize_reasoning_effort(data)
+    if error:
+        return jsonify({"success": False, "error": error}), 400
     try:
         data["capabilities"] = parse_capabilities(data.get("capabilities") or {
             "version": "model-capabilities/v1", "operations": {"chat": "advertised"},
@@ -99,6 +143,7 @@ def api_create_model():
                 "timeout": data.get("timeout", 60),
                 "thinking": data.get("thinking", 0),
                 "thinking_budget": data.get("thinking_budget", 0),
+                "reasoning_effort": data.get("reasoning_effort"),
                 "temperature": data.get("temperature"),
                 "enabled": data.get("enabled", 1),
                 "is_default": data.get("is_default", 0),
@@ -134,11 +179,12 @@ def api_update_model(model_id):
         return jsonify({"success": False, "error": "Model not found"}), 404
     model_id = model["id"]
 
-    # Model connection values are migration compatibility data only. Existing
-    # overrides remain readable by the resolver but administration cannot add or
-    # alter them after the provider-owned connection migration.
-    if "base_url" in data or "api_key" in data:
-        return jsonify({"success": False, "error": "model endpoint and credentials are legacy compatibility fields; edit the provider instead"}), 400
+    # Credentials stay provider-owned; the connection source may be overridden per model.
+    if "api_key" in data:
+        return jsonify({"success": False, "error": "model credentials are provider-owned; edit the provider instead"}), 400
+    error = _normalize_base_url(data) or _normalize_reasoning_effort(data)
+    if error:
+        return jsonify({"success": False, "error": error}), 400
     if "capabilities" in data:
         try:
             data["capabilities"] = parse_capabilities(data["capabilities"]).to_dict()
@@ -205,6 +251,7 @@ def api_clone_model(model_id):
         "timeout": source.get("timeout", 60),
         "thinking": source.get("thinking", 0),
         "thinking_budget": source.get("thinking_budget", 0),
+        "reasoning_effort": source.get("reasoning_effort"),
         "temperature": source.get("temperature"),
         "enabled": source.get("enabled", 1),
         "is_default": 0,
@@ -314,6 +361,35 @@ def api_ping_model(model_id):
     return jsonify({"success": True, "latency_ms": latency, "reply": reply[:80]})
 
 
+def _systemone_model_probe(model_id: str, model: Dict[str, Any]):
+    """Probe a native ``systemone.questions.v1`` model with its real decision contract."""
+    from backend.tools.lib import systemone_probe
+
+    route = db.resolve_model_route(model_id) if hasattr(db, "resolve_model_route") else None
+    endpoint = (route.provider.endpoint if route else None) or model.get("base_url")
+    if not endpoint:
+        return jsonify({"success": False, "error": "No base_url configured", "status_code": 400}), 400
+
+    payload, status = systemone_probe.run_probe(
+        endpoint,
+        model_name=model.get("model_name"),
+        api_key=model.get("api_key"),
+        timeout=model.get("timeout"),
+        label=model_id,
+    )
+    if payload.get("success"):
+        _logger.info(
+            "systemone probe ok model=%s endpoint=%s latency_ms=%s",
+            model_id, endpoint, payload.get("latency_ms"),
+        )
+    else:
+        _logger.info(
+            "systemone probe failed model=%s endpoint=%s status=%s",
+            model_id, endpoint, payload.get("status_code"),
+        )
+    return jsonify(payload), status
+
+
 @models_bp.route("/api/models/<path:model_id>/test", methods=["POST"])
 def api_test_model(model_id):
     """Test connection to model endpoint."""
@@ -343,6 +419,12 @@ def api_test_model(model_id):
             client = CodexClient(token, base_url)
             result = client.test_connection()
             return jsonify(result)
+
+        # Native decision models speak their own contract: a real decision probe
+        # replaces the OpenAI-style ``GET {base_url}/models`` health check, which
+        # does not exist under a ``/v1/systemone`` endpoint.
+        if model.get("adapter_key") == AdapterKey.SYSTEMONE_QUESTIONS_V1.value:
+            return _systemone_model_probe(model_id, model)
 
         # Try to reach the base URL
         base_url = model.get("base_url")

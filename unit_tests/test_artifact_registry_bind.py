@@ -67,7 +67,9 @@ def test_docker_container_cmd_includes_artifacts_bind(tmp_path, monkeypatch):
     assert cid == b"cid123"
     assert calls, "docker run should have been invoked"
 
-    run_cmd = calls[0]
+    # The image is inspected once before the container starts (PIT-373), so the
+    # run call is not necessarily first.
+    run_cmd = next(c for c in calls if c and c[0] == 'run')
     assert "-v" in run_cmd
     mounts = [run_cmd[i + 1] for i, a in enumerate(run_cmd) if a == "-v"]
     expected = f"{docker_backend._ARTIFACTS_ROOT}/rina/artifacts:/workspace/shared/agents/rina/artifacts:rw"
@@ -89,7 +91,9 @@ def test_docker_container_cmd_skips_artifacts_bind_for_no_agent(monkeypatch, tmp
         "sess-y", agent_id="", workspace=str(tmp_path), persistent=False
     )
     assert err is None and cid == b"cid123"
-    run_cmd = calls[0]
+    # The image is inspected once before the container starts (PIT-373), so the
+    # run call is not necessarily first.
+    run_cmd = next(c for c in calls if c and c[0] == 'run')
     mounts = [run_cmd[i + 1] for i, a in enumerate(run_cmd) if a == "-v"]
     assert not any("/workspace/shared/agents/" in m for m in mounts)
 
@@ -190,7 +194,7 @@ def test_bwrap_resolve_path_roundtrip_registry(tmp_path):
 
 def test_resolve_workspace_path_artifacts_maps_to_host_registry():
     from backend.tools._workspace import resolve_workspace_path, _SHARED_AGENTS_DIR
-    agent = {'id': 'rina', 'workspace': '/home/robin/dev/evonic/agents/rina',
+    agent = {'id': 'rina', 'workspace': '/srv/evonic/agents/rina',
              'sandbox_enabled': 1}
     resolved = resolve_workspace_path(
         agent, '/workspace/shared/agents/rina/artifacts/location-variations.md', '/workspace')
@@ -212,14 +216,14 @@ def test_resolve_workspace_path_artifacts_subagent_uses_parent():
 
 def test_resolve_workspace_path_non_artifacts_untouched():
     from backend.tools._workspace import resolve_workspace_path
-    agent = {'id': 'rina', 'workspace': '/home/robin/dev/evonic/agents/rina',
+    agent = {'id': 'rina', 'workspace': '/srv/evonic/agents/rina',
              'sandbox_enabled': 1}
     resolved = resolve_workspace_path(agent, '/workspace/pics/foo.png', '/workspace')
-    assert resolved == '/home/robin/dev/evonic/agents/rina/pics/foo.png'
+    assert resolved == '/srv/evonic/agents/rina/pics/foo.png'
     # Other agents' artifacts must NOT be hijacked to rina's registry
     other = resolve_workspace_path(
-        agent, '/workspace/shared/agents/siwa/artifacts/y.md', '/workspace')
-    assert other == '/home/robin/dev/evonic/agents/rina/shared/agents/siwa/artifacts/y.md'
+        agent, '/workspace/shared/agents/demo/artifacts/y.md', '/workspace')
+    assert other == '/srv/evonic/agents/rina/shared/agents/demo/artifacts/y.md'
 
 
 # ---------------------------------------------------------------------------
@@ -266,7 +270,9 @@ def test_docker_skips_artifacts_bind_when_workspace_is_base(monkeypatch):
         'sess-w', agent_id='rina', workspace=base, persistent=False
     )
     assert err is None and cid == b'cid123'
-    run_cmd = calls[0]
+    # The image is inspected once before the container starts (PIT-373), so the
+    # run call is not necessarily first.
+    run_cmd = next(c for c in calls if c and c[0] == 'run')
     mounts = [run_cmd[i + 1] for i, a in enumerate(run_cmd) if a == '-v']
     assert not any('/workspace/shared/agents/' in m for m in mounts)
 

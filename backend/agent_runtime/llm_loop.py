@@ -11,6 +11,7 @@ Split from the original monolith (Layout C / Pipeline):
 """
 
 import collections
+import contextvars
 import difflib
 import json
 import logging
@@ -23,6 +24,7 @@ from dataclasses import dataclass, replace
 from typing import Dict, Any, List, Optional
 
 from config import AGENT_PARALLEL_TOOL_WAIT_TIMEOUT
+from backend.reasoning_effort import resolve_reasoning_effort
 
 _logger = logging.getLogger(__name__)
 
@@ -81,6 +83,36 @@ class EffectiveRequest:
 # The total wait remains bounded by AGENT_PARALLEL_TOOL_WAIT_TIMEOUT.
 _PARALLEL_TOOL_POLL_INTERVAL_SECONDS = 0.1
 
+_STOPPED = object()
+
+
+def _run_interruptible(fn, stop_event):
+    """Run ``fn()`` in a worker thread and return as soon as /stop is signalled.
+
+    Returns ``_STOPPED`` on stop; the worker is abandoned (Python cannot kill a
+    running thread) and its eventual result or exception is discarded. Used for
+    calls that can block for a long time (LLM completion, long-running tools) so
+    /stop takes effect immediately instead of at the next safe point.
+    """
+    box = {}
+    ctx = contextvars.copy_context()
+
+    def _worker():
+        try:
+            box['value'] = ctx.run(fn)
+        except BaseException as exc:  # re-raised in the caller's thread
+            box['error'] = exc
+
+    t = threading.Thread(target=_worker, daemon=True, name='interruptible-call')
+    t.start()
+    while t.is_alive():
+        t.join(_PARALLEL_TOOL_POLL_INTERVAL_SECONDS)
+        if stop_event.is_set() and t.is_alive():
+            return _STOPPED
+    if 'error' in box:
+        raise box['error']
+    return box.get('value')
+
 # Injected once per turn when implementation work happened but the agent never
 # called update_tasks — the final answer is held back until the model reconciles.
 _TASK_BOOKKEEPING_REMINDER = (
@@ -91,6 +123,29 @@ _TASK_BOOKKEEPING_REMINDER = (
     "in_progress. Then repeat your final answer. If the list is already "
     "accurate, repeat your final answer unchanged."
 )
+
+# Mid-turn nudge: tool iterations without an update_tasks call before the
+# agent is reminded to reconcile its (still open) task list.
+_TASK_PROGRESS_NUDGE_EVERY = 8
+
+
+def _build_task_progress_nudge(tasks: list) -> str:
+    """Build the mid-turn reminder listing the agent's still-open tasks."""
+    from backend.agent_state import STATUS_ICON
+    open_lines = "\n".join(
+        f"- {STATUS_ICON.get(t.get('status'), '[ ]')} #{t['id']} {t.get('text') or ''}"
+        for t in tasks if t.get('status') in ('pending', 'in_progress'))
+    return (
+        "[SYSTEM REMINDER] You have not updated your task list in a while "
+        "and these tasks are still open:\n"
+        f"{open_lines}\n"
+        "Reconcile it now with update_tasks: mark finished tasks as done and "
+        "keep only the task you are actually working on as in_progress. If a "
+        "task is no longer relevant (the request changed or it is left over "
+        "from earlier work), remove it with update_tasks(action='remove', "
+        "task_id=N) or replace the list with action='set'. Then continue your "
+        "work; do not stop or answer the user just because of this reminder."
+    )
 
 # ── Import from split modules ───────────────────────────────────────────────
 
@@ -480,6 +535,7 @@ def run_tool_loop(agent: Dict[str, Any],
     _tool_errors = False
     _explicit_task_update_turn = False  # any update_tasks call this turn (turn-scoped)
     _task_reminder_fired = False        # bookkeeping reminder fires at most once per turn
+    _iters_since_task_update = 0        # tool batches since the last update_tasks call
 
     def _is_mutating_tool(tool_name: str) -> bool:
         """Return whether a tool represents implementation work."""
@@ -537,6 +593,10 @@ def run_tool_loop(agent: Dict[str, Any],
             agent_context.get('trusted_attachment_mime_types') or []),
         'turn_index': _turn_index,
     }
+
+    # Only tool guards get the metadata of the message that started the turn; it stays out of emitted events.
+    _guard_context = {**_gate_context,
+                      'turn_metadata': dict(agent_context.get('trusted_turn_metadata') or {})}
 
     def _finalize_gate_response(response: str, source: str):
         duration = round(time.time() - _loop_start_time, 1)
@@ -767,6 +827,27 @@ def run_tool_loop(agent: Dict[str, Any],
     except (TypeError, ValueError):
         pass
 
+    # Per-agent reasoning-effort override, resolved once per turn. It belongs to
+    # the agent, not to any particular model, so it applies to every config built
+    # below: the session model override, the persisted/mid-loop fallback model and
+    # the agent's own model. `agent` may be a partial dict (explorer rows carry
+    # only a model), hence the DB fallback.
+    _agent_reasoning_effort = None
+    try:
+        if isinstance(agent, dict) and 'reasoning_effort' in agent:
+            _effort_row = agent
+        else:
+            _effort_row = db.get_agent(agent_id) or {}
+        _agent_reasoning_effort = (_effort_row or {}).get('reasoning_effort')
+    except Exception as e:
+        _logger.debug("Could not resolve reasoning_effort for agent %s: %s", agent_id, e)
+    # Only a non-empty string is an override; anything else (NULL, legacy junk)
+    # means "inherit the model value".
+    if isinstance(_agent_reasoning_effort, str) and _agent_reasoning_effort.strip():
+        _agent_reasoning_effort = _agent_reasoning_effort.strip().lower()
+    else:
+        _agent_reasoning_effort = None
+
     # Helper: build model_config dict from a model DB row
     def _build_model_config(_model: dict) -> dict:
         return {
@@ -777,6 +858,9 @@ def run_tool_loop(agent: Dict[str, Any],
             'timeout': _model.get('timeout', 60),
             'thinking': bool(_model.get('thinking', False)),
             'thinking_budget': int(_model.get('thinking_budget', 0) or 0),
+            # Agent override > model default > None (LLMClient omits the key).
+            'reasoning_effort': resolve_reasoning_effort(
+                _agent_reasoning_effort, _model.get('reasoning_effort')),
             'max_tokens': _model.get('max_tokens', 32768),
             'context_window': _model.get('context_window'),
             'temperature': _model.get('temperature'),
@@ -920,10 +1004,12 @@ def run_tool_loop(agent: Dict[str, Any],
             'restored_from_state': True,
         })
 
-    # If the model doesn't support vision, replace image content with a text instruction
-    # so the LLM can inform the user in their own language.
+    # If the model doesn't support vision — or the agent's vision is switched
+    # off — replace image content with a text instruction so the LLM can inform
+    # the user in their own language.
     _vision_supported = bool((agent_model_config or {}).get('vision_supported', False))
-    if not _vision_supported:
+    _vision_enabled = bool(agent.get('vision_enabled', 1))
+    if not (_vision_supported and _vision_enabled):
         _patched = []
         for _msg in messages:
             _content = _msg.get('content')
@@ -932,27 +1018,39 @@ def run_tool_loop(agent: Dict[str, Any],
                 if _has_img:
                     _text_parts = [p['text'] for p in _content if isinstance(p, dict) and p.get('type') == 'text']
                     _user_text = _text_parts[0] if _text_parts else ''
-                    _note = (
-                        f"[System note: The user sent an image{(' with the message: ' + _user_text) if _user_text else ''}, "
-                        "but this model does not support image processing. "
-                        "Please inform the user politely that you cannot process images with the current model, "
-                        "and respond in the same language the user is using. "
-                        "Troubleshooting: https://evonic.dev/troubleshooting/agent-vision/]"
-                    )
+                    if _vision_supported:
+                        _note = (
+                            f"[System note: The user sent an image{(' with the message: ' + _user_text) if _user_text else ''}, "
+                            "but image processing is disabled for this agent (vision_enabled=0). "
+                            "Please inform the user politely that image processing is disabled for this agent, "
+                            "and respond in the same language the user is using. "
+                            "Troubleshooting: https://evonic.dev/troubleshooting/agent-vision/]"
+                        )
+                    else:
+                        _note = (
+                            f"[System note: The user sent an image{(' with the message: ' + _user_text) if _user_text else ''}, "
+                            "but this model does not support image processing. "
+                            "Please inform the user politely that you cannot process images with the current model, "
+                            "and respond in the same language the user is using. "
+                            "Troubleshooting: https://evonic.dev/troubleshooting/agent-vision/]"
+                        )
                     _msg = {**_msg, 'content': _note}
             _patched.append(_msg)
         messages = _patched
 
     # Vision-capable models read recent image attachments natively (on a copy of
-    # the messages; the canonical history stays text-only). Opt out per agent
-    # with the ``image_input_mode=describe`` variable.
-    if _vision_supported:
+    # the messages; the canonical history stays text-only). The decision is made
+    # once per turn and reused for every copy — the native attachment call, the
+    # describe_image hint and any late-injected user message — so the note can
+    # never promise a tool call that the model does not need, and a per-agent
+    # vision toggle always wins over the model's capability.
+    from backend.agent_runtime import native_images as _native_images
+    _native_image_mode = _native_images.native_images_for_turn(agent, agent_model_config)
+    if _native_image_mode:
         try:
-            from backend.agent_runtime import native_images
-            if native_images.native_mode_enabled(
-                    agent_model_config, db.get_agent_variables_dict(db_agent_id)):
-                messages = native_images.attach_native_images(
-                    messages, session_id, db_agent_id, db)
+            messages = _native_images.strip_describe_image_hints(messages)
+            messages = _native_images.attach_native_images(
+                messages, session_id, db_agent_id, db)
         except Exception:
             _logger.warning("Native image attachment failed; falling back to describe_image",
                             exc_info=True)
@@ -1058,6 +1156,12 @@ def run_tool_loop(agent: Dict[str, Any],
                     break
             if injected_parts:
                 merged = "\n\n".join(injected_parts)
+                if _native_image_mode:
+                    # Injected content is rendered by the runtime before this
+                    # loop sees it, so it may still carry a describe_image hint
+                    # for an image the model already receives natively.
+                    merged = _native_images.strip_describe_image_hints(
+                        [{'role': 'user', 'content': merged}])[0].get('content', merged)
                 messages.append({"role": "user", "content": merged})
                 # Reset iteration counter so injected tasks (e.g. next kanban task in
                 # autopilot mode) each get a fresh budget instead of sharing the counter
@@ -1221,6 +1325,14 @@ def run_tool_loop(agent: Dict[str, Any],
                 and not _active_projection.failed_open)
             else messages
         )
+        # Images that tools returned this turn follow the same per-turn native decision as user
+        # images (on this request's copy only)
+        if _native_image_mode:
+            try:
+                _request_messages = _native_images.attach_tool_images(
+                    _request_messages, session_id, db_agent_id, db)
+            except Exception:
+                _logger.warning("Tool image attachment failed", exc_info=True)
         _request = EffectiveRequest(
             messages=_request_messages,
             tools=_effective_tools,
@@ -1328,16 +1440,24 @@ def run_tool_loop(agent: Dict[str, Any],
                                        path='budget_' + _budget_plan.stage)
             _required_choice = _budget_plan.tool_choice
         with llm_lock:
-            result = llm.chat_completion(
-                messages=_request.messages,
-                tools=_request.tools,
-                temperature=None,
-                enable_thinking=_enable_thinking_this_call,
-                max_tokens=None,
-                log_file=llm_log_path,
-                tool_choice=_required_choice,
-                **({'stream_callback': _thinking_stream} if _thinking_stream else {}),
-            )
+            # Interruptible so /stop doesn't wait for a long generation to finish.
+            def _chat_call():
+                # Lets the client sever a streaming request on /stop.
+                from backend.llm_client import llm_cancel_event
+                llm_cancel_event.set(stop_event)
+                return llm.chat_completion(
+                    messages=_request.messages,
+                    tools=_request.tools,
+                    temperature=None,
+                    enable_thinking=_enable_thinking_this_call,
+                    max_tokens=None,
+                    log_file=llm_log_path,
+                    tool_choice=_required_choice,
+                    **({'stream_callback': _thinking_stream} if _thinking_stream else {}),
+                )
+            result = _run_interruptible(_chat_call, stop_event)
+        if result is _STOPPED:
+            result = {'success': False, 'error_type': 'stopped'}
         if _thinking_stream:
             _thinking_stream.flush()
 
@@ -1754,8 +1874,10 @@ def run_tool_loop(agent: Dict[str, Any],
                         result = _fallback_result
                         _request = _fallback_request
                         _fallback_succeeded = True
-                        if not _using_global_fallback and not _session_model_override:
-                            # Persist per-agent fallback model ID to agent_state.
+                        if not _session_model_override:
+                            # Persist the fallback model ID to agent_state (per-agent and global-default
+                            # fallbacks alike) so Agent State, /model and /state report the model in use.
+                            # The next turn probes the primary and clears this once it recovers.
                             try:
                                 _as_raw = db.get_agent_state(agent_id)
                                 _as = json.loads(_as_raw) if _as_raw else {}
@@ -2473,7 +2595,7 @@ def run_tool_loop(agent: Dict[str, Any],
             try:
                 for p_idx in sorted(_parallel_indices):
                     _tc_p, _fn_p, _args_p, _pt_p = _tool_records[p_idx]
-                    _gr = _guard_p2(agent_id, _fn_p, _args_p, _gate_context)
+                    _gr = _guard_p2(agent_id, _fn_p, _args_p, _guard_context)
                     if _gr:
                         _parallel_jobs[p_idx] = {
                             'error': _gr.get('error', 'Blocked by plugin guard'),
@@ -2560,7 +2682,7 @@ def run_tool_loop(agent: Dict[str, Any],
                 tool_result = _parallel_results[i]
             else:
                 from backend.plugin_manager import check_tool_guards
-                guard_result = check_tool_guards(agent_id, fn_name, args, _gate_context)
+                guard_result = check_tool_guards(agent_id, fn_name, args, _guard_context)
                 if guard_result:
                     if guard_result.get('level') == 'requires_approval':
                         tool_result = guard_result  # handled by approval flow below
@@ -2570,9 +2692,13 @@ def run_tool_loop(agent: Dict[str, Any],
                                                       'Blocked by plugin guard'),
                             'blocked_by': 'tool_guard'}
                 else:
-                    tool_result = _execute_tool_core(fn_name, args,
-                                                     builtin_exec, real_exec,
-                                                     agent_context)
+                    tool_result = _run_interruptible(
+                        lambda: _execute_tool_core(fn_name, args,
+                                                   builtin_exec, real_exec,
+                                                   agent_context),
+                        stop_event)
+                    if tool_result is _STOPPED:
+                        tool_result = {'error': 'Execution stopped by user'}
 
             # Safety provenance rides out-of-band on the tool result.  Strip it
             # here, before the result is serialized for the LLM, logged, or shown
@@ -2892,6 +3018,14 @@ def run_tool_loop(agent: Dict[str, Any],
                                     tool_result = _warning + tool_result
                             # 'log' mode: just logs, no modification
 
+            # Images a tool returned become session attachments; the result keeps a reference
+            if isinstance(tool_result, dict) and tool_result.get('images'):
+                try:
+                    from backend.agent_runtime import tool_images
+                    tool_result = tool_images.store(tool_result, db_agent_id, session_id, fn_name, db)
+                except Exception:
+                    _logger.warning("Could not store images returned by %r", fn_name, exc_info=True)
+
             # Serialize tool result for LLM (always valid JSON when possible)
             try:
                 result_str = json.dumps(tool_result)
@@ -3117,6 +3251,23 @@ def run_tool_loop(agent: Dict[str, Any],
 
         # Count this as one tool iteration (what the user sees as "iterations")
         _iteration += 1
+
+        # Mid-turn task nudge: remind the agent to reconcile open tasks when it
+        # has gone several tool batches without calling update_tasks.
+        _iters_since_task_update = 0 if _explicit_task_update else _iters_since_task_update + 1
+        _nudge_ms = agent_context.get('agent_state')
+        if (_iters_since_task_update >= _TASK_PROGRESS_NUDGE_EVERY
+                and _nudge_ms is not None
+                and 'update_tasks' in _available_tool_names
+                and any(t.get('status') in ('pending', 'in_progress')
+                        for t in _nudge_ms.tasks)
+                and not stop_event.is_set()
+                and not _tool_args_force_stop_injected):
+            messages.append({
+                "role": "user",
+                "content": _build_task_progress_nudge(_nudge_ms.tasks),
+            })
+            _iters_since_task_update = 0
 
         # Tool calls executed successfully — reset continuation nudge counter
         _continuation_nudge_count = 0

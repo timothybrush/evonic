@@ -756,7 +756,9 @@ function _walkSanitize(node) {
         if (child.nodeType === Node.ELEMENT_NODE) {
             const tag = child.tagName.toLowerCase();
             if (!ALLOWED_TAGS.has(tag)) {
-                // Replace with its children (keep text content)
+                // Replace with its children (keep text content). Sanitize them
+                // first: once hoisted they are no longer in this loop's snapshot.
+                _walkSanitize(child);
                 while (child.firstChild) node.insertBefore(child.firstChild, child);
                 node.removeChild(child);
                 continue;
@@ -1444,6 +1446,19 @@ function _computeLineDiff(oldLines, newLines) {
     return ops.reverse();
 }
 
+// Renders unified-diff text with the shared patch viewer (js/patch-viewer.js).
+// Returns null when the viewer is unavailable or the text has no @@ hunks, so
+// callers can fall back to highlightDiff.
+function _renderPatchViewer(patchText, maxHeight) {
+    const viewer = typeof window !== 'undefined' && window.EvPatchViewer;
+    if (!viewer) return null;
+    const hasHunks = viewer.parse(patchText).files.some(f => f.hunks.length);
+    if (!hasHunks) return null;
+    const $box = $('<div class="mt-0.5">').html(viewer.render(patchText));
+    if (maxHeight) $box.css({ 'max-height': maxHeight + 'px', 'overflow-y': 'auto' });
+    return $box;
+}
+
 function _renderStrReplaceDiff(oldStr, newStr, filePath) {
     const oldLines = String(oldStr).split('\n'), newLines = String(newStr).split('\n');
     const ops = _computeLineDiff(oldLines, newLines);
@@ -1460,6 +1475,7 @@ function _renderStrReplaceDiff(oldStr, newStr, filePath) {
     if (hs !== -1) hunks.push([hs,he]);
 
     let html = '';
+    let patchText = filePath ? `--- ${filePath}\n+++ ${filePath}\n` : '';
     if (filePath) html += `<span class="hl-diff-filename">--- ${escape(String(filePath))}</span>\n<span class="hl-diff-filename">+++ ${escape(String(filePath))}</span>\n`;
     for (const [lo, hi] of hunks) {
         let oldLn=1,newLn=1;
@@ -1467,6 +1483,11 @@ function _renderStrReplaceDiff(oldStr, newStr, filePath) {
         let oldC=0,newC=0;
         for (let k=lo;k<=hi;k++) { if(ops[k].type!=='add') oldC++; if(ops[k].type!=='remove') newC++; }
         html += `<span class="hl-diff-header">@@ -${oldLn},${oldC} +${newLn},${newC} @@</span>\n`;
+        patchText += `@@ -${oldLn},${oldC} +${newLn},${newC} @@\n`;
+        for (let k = lo; k <= hi; k++) {
+            const { type, line } = ops[k];
+            patchText += (type === 'add' ? '+' : type === 'remove' ? '-' : ' ') + line + '\n';
+        }
         for (let k = lo; k <= hi;) {
             const { type, line } = ops[k];
             if (type === 'remove') {
@@ -1481,7 +1502,8 @@ function _renderStrReplaceDiff(oldStr, newStr, filePath) {
             k++;
         }
     }
-    return $('<pre class="diff-code-block mt-0.5" style="max-height:400px;overflow-y:auto">').html(html);
+    return _renderPatchViewer(patchText, 400)
+        || $('<pre class="diff-code-block mt-0.5" style="max-height:400px;overflow-y:auto">').html(html);
 }
 
 function _buildToolCallDetail(tool, args, paramTypes) {
@@ -1510,7 +1532,8 @@ function _buildToolCallDetail(tool, args, paramTypes) {
     for (const {key, value, view} of blockParams) {
         $wrap.append($('<div class="text-[10px] uppercase tracking-wide text-blue-400 font-semibold mt-1.5">').text(key));
         if (view === 'code') $wrap.append($('<pre class="runpy-code-block mt-0.5">').html(highlightPython(String(value))));
-        else if (view === 'diff') $wrap.append($('<pre class="diff-code-block mt-0.5">').html(highlightDiff(String(value))));
+        else if (view === 'diff') $wrap.append(_renderPatchViewer(String(value))
+            || $('<pre class="diff-code-block mt-0.5">').html(highlightDiff(String(value))));
         else $wrap.append($('<pre class="text-xs bg-gray-50 dark:bg-gray-900 border border-gray-200 rounded p-2 overflow-x-auto font-mono text-gray-700 max-h-[300px] whitespace-pre-wrap">').text(String(value)));
     }
     return $wrap;
@@ -2448,6 +2471,10 @@ async function _renderViewerContent($body, url, filename, category) {
         } else if (_TEXT_EXTS.includes(ext) || category === 'text') {
             const text = await (await fetch(url)).text();
             _viewerRawContent = text;
+            if ((ext === 'patch' || ext === 'diff') && window.EvPatchViewer) {
+                $body.html(window.EvPatchViewer.render(text));
+                return;
+            }
             $body.html(`<pre class="bg-gray-50 dark:bg-gray-900 rounded-md p-4 text-sm text-gray-800 dark:text-gray-200 overflow-x-auto max-h-[70vh] whitespace-pre-wrap font-mono">${_escape(text)}</pre>`);
         } else {
             $body.html(
@@ -3625,7 +3652,10 @@ class ChatUI {
     clear() {
         this._turns.forEach(turn => turn.dispose('clear'));
         this._turns.clear();
-        this.$container.empty();
+        // Not .empty(): that strips jQuery handlers from everything inside, and the open
+        // ask_user card (static/js/ask-user.js) stays on screen, so it would look fine but
+        // ignore every click. The card leaves on its own once its question is resolved.
+        this.$container.contents().filter((_, node) => node.id !== 'ask-user-dock').remove();
         this._lastLiveTurnId = null;
     }
 
@@ -3749,8 +3779,16 @@ class ChatUI {
                 continue;
             }
             if (entry.type === 'intermediate') {
-                _ensureTurn();
-                thinkingTurn.ingest({ event: 'response_chunk', data: { content: entry.content, is_final: false }, seq: 0 });
+                // Shown in the chat as its own message, with the thinking bubble split around it.
+                if (thinkingTurn) {
+                    if (thinkingTurn.$timeline.find('.timeline-entry').length) {
+                        thinkingTurn.ingest({ event: 'done', data: {}, seq: 0 });
+                    } else {
+                        thinkingTurn.dispose('replay_intermediate');
+                    }
+                    thinkingTurn = null;
+                }
+                this.appendMessage('assistant', entry.content || '', { timestamp: entry.ts || entry.created_at || null });
                 continue;
             }
             if (entry.type === 'final') {
@@ -3909,8 +3947,10 @@ class ChatUI {
     showThinkingIndicator(startTs, insertAfterEl) {
         // Anchor to the explicit element if given, otherwise the very last child so the
         // thinking bubble always appears at the end (not anchored to last user message,
-        // which may be mid-conversation when called without an explicit anchor).
-        const $anchor = insertAfterEl ? $(insertAfterEl) : this.$container.children().last();
+        // which may be mid-conversation when called without an explicit anchor). The open
+        // ask_user card dock is skipped: it is pinned to the bottom of the container and
+        // must stay below the bubble.
+        const $anchor = insertAfterEl ? $(insertAfterEl) : this.$container.children().not('#ask-user-dock').last();
         const turn = this.beginTurn($anchor);
         if (startTs) turn._startTime = startTs;
         this._lastLiveTurnId = turn.id; // track for duplicate-bubble detection
@@ -3919,6 +3959,17 @@ class ChatUI {
         // restoreActiveReasoning after /stop, idle poll, etc.).
         this.markQueuedAsDelivered();
         return turn;
+    }
+
+    
+    splitForIntermediate(turnOrId, content, timestamp) {
+        const turn = typeof turnOrId === 'string' ? this._turns.get(turnOrId) : turnOrId;
+        if (turn) {
+            if (this.getTimelineEntryCount(turn)) this.finalizeThinkingBubble(turn);
+            else this.removeThinkingIndicator(turn);
+        }
+        this.appendMessage('assistant', content, { timestamp: timestamp || Date.now() });
+        return this.showThinkingIndicator();
     }
 
     
