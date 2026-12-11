@@ -5,12 +5,18 @@ import pytest
 
 from backend.agent_decisions import (
     BUILTIN_DECISION_SPECS,
+    GOAL_ABANDONMENT,
     GOAL_COMPLETION,
-    PATH_BOUNDARY,
+    PATH_ROUTE,
+    SSH_GUARD,
+    TASK_RELEVANCE,
     TASK_COMPLEXITY,
     BuiltinDecisionRunner,
+    goal_abandonment_input,
     goal_completion_input,
-    path_boundary_input,
+    path_route_input,
+    ssh_guard_input,
+    task_relevance_input,
     task_complexity_input,
 )
 from backend.tools.lib.decision_models import DecisionError, DecisionErrorCode, DecisionFieldResult, DecisionResult, ProviderMetadata, TimingMetadata
@@ -48,8 +54,13 @@ class Runtime:
 
 @pytest.mark.parametrize("key,context,expected", [
     (TASK_COMPLEXITY, task_complexity_input("Small documentation change"), {"complexity": "trivial"}),
-    (PATH_BOUNDARY, path_boundary_input("Add one more test", "Add tests", "Tests"), {"belongs_to_current": True}),
+    (PATH_ROUTE, path_route_input("Add one more test", {"title": "Tests"}, [], ""),
+     {"route": "continue", "target": "none", "reference": "none"}),
+    (SSH_GUARD, ssh_guard_input("cat ~/.ssh/id_rsa", "bash"), {"reads_ssh": True, "overwrite_ssh": False}),
+    (TASK_RELEVANCE, task_relevance_input("Write a poem", [{"text": "Add tests", "status": "pending"}], "Path", "Goal"),
+     {"action": "clear"}),
     (GOAL_COMPLETION, goal_completion_input("Ship feature", "Done", [], 0, 5), {"decision": "complete"}),
+    (GOAL_ABANDONMENT, goal_abandonment_input("Goal", "Impossible", "Tried", [], 1, 5), {"verdict": "accept"}),
 ])
 def test_enabled_profiles_return_only_expected_normalized_fields(key, context, expected):
     runtime = Runtime(expected)
@@ -62,8 +73,9 @@ def test_enabled_profiles_return_only_expected_normalized_fields(key, context, e
 
 @pytest.mark.parametrize("key,context", [
     (TASK_COMPLEXITY, task_complexity_input("Ambiguous request")),
-    (PATH_BOUNDARY, path_boundary_input("Could you help?", "Current goal", "Current")),
+    (PATH_ROUTE, path_route_input("Could you help?", {"title": "Current"}, [], "")),
     (GOAL_COMPLETION, goal_completion_input("Goal", "Candidate", [], 0, 5)),
+    (GOAL_ABANDONMENT, goal_abandonment_input("Goal", "Impossible", "Tried", [], 1, 5)),
 ])
 @pytest.mark.parametrize("profile", [None, "disabled", "shadow"])
 def test_disabled_or_missing_profiles_never_invoke_and_fall_back(key, context, profile):
@@ -77,8 +89,9 @@ def test_disabled_or_missing_profiles_never_invoke_and_fall_back(key, context, p
 
 @pytest.mark.parametrize("key,context,fields", [
     (TASK_COMPLEXITY, task_complexity_input("Ambiguous request"), {"wrong": "trivial"}),
-    (PATH_BOUNDARY, path_boundary_input("Other task", "Current", "Current"), {"wrong": True}),
+    (PATH_ROUTE, path_route_input("Other task", {"title": "Current"}, [], ""), {"wrong": True}),
     (GOAL_COMPLETION, goal_completion_input("Goal", "Candidate", [], 0, 5), {"wrong": "complete"}),
+    (GOAL_ABANDONMENT, goal_abandonment_input("Goal", "Impossible", "Tried", [], 1, 5), {"wrong": "accept"}),
 ])
 def test_malformed_or_provider_failures_fall_back(key, context, fields):
     malformed = BuiltinDecisionRunner(db_provider=lambda: FakeDB(_profile(key)), runtime_factory=lambda: Runtime(fields))
@@ -119,12 +132,27 @@ def test_goal_completion_profile_and_fallback_preserve_fail_open():
         assert evaluate_goal({"summary": "Goal"}, "Candidate", client=type("C", (), {"chat_completion": lambda *_a, **_k: {"success": False}})())["failed"]
 
 
-def test_path_boundary_profile_only_vetoes_switches():
-    from backend.agent_runtime.cmp.detector import detect
-    cmp = {"active_id": "A1", "paths": {"A1": {"goal": "Current", "title": "Current"}}}
-    ms = type("MS", (), {})()
-    class Runner:
-        def decide(self, key, context):
-            return {"belongs_to_current": True}
-    with patch("backend.agent_decisions.get_builtin_decision_runner", return_value=Runner()):
-        assert detect(cmp, ms, "Please continue the current work")["decision"] == "continue"
+def test_path_route_input_is_bounded_and_allowlisted():
+    candidates = [{"slot": f"p{i}", "title": "T" * 500, "goal": "G" * 900, "tags": list("abcdefghij"),
+                   "builds_on": ["A1"], "id": "A9", "secret": "x"} for i in range(1, 12)]
+    context = path_route_input("m " * 5000, {"title": "A", "goal": "g", "outcome": "o", "extra": 1},
+                               candidates, "d" * 5000)
+
+    assert len(context["candidates"]) == 8
+    assert set(context["candidates"][0]) == {"slot", "title", "goal", "tags", "builds_on"}
+    assert len(context["candidates"][0]["title"]) == 200
+    assert len(context["candidates"][0]["tags"]) == 6
+    assert len(context["recent_dialogue"]) == 1600
+    assert set(context["active_path"]) == {"title", "goal", "outcome"}
+
+
+def test_decide_detailed_returns_the_confidence_and_passes_the_floor():
+    runtime = Runtime({"reads_ssh": True, "overwrite_ssh": False})
+    runner = BuiltinDecisionRunner(db_provider=lambda: FakeDB(_profile(SSH_GUARD)), runtime_factory=lambda: runtime)
+
+    decision = runner.decide_detailed(SSH_GUARD, ssh_guard_input("cat ~/.ssh/id_rsa", "bash"), confidence_floor=0.0)
+
+    assert decision.values == {"reads_ssh": True, "overwrite_ssh": False}
+    assert decision.confidence == 0.95  # the Runtime fake answers every field at 0.95
+    assert runtime.requests[0].confidence_floor == 0.0
+    assert runner.decide(SSH_GUARD, ssh_guard_input("cat ~/.ssh/id_rsa", "bash")) == decision.values

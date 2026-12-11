@@ -169,22 +169,69 @@ def unregister_message_interceptor(fn: Callable) -> None:
         _message_interceptors.remove(fn)
 
 
-def run_message_interceptors(agent_id: str, content: str, messages: list) -> list:
-    """Run all registered interceptors. Returns a flat list of message dicts to inject."""
+def _accepts_session_id(fn: Callable) -> bool:
+    """Return True if *fn* can take a ``session_id`` keyword argument.
+
+    Lets hooks opt in to session scoping while legacy hooks that only know
+    ``(agent_id, ...)`` keep working unchanged.
+    """
+    try:
+        import inspect
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if 'session_id' in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _interceptor_id(fn: Callable) -> str:
+    """Human-readable id for a registered interceptor (``module.function``)."""
+    name = getattr(fn, '__name__', None) or repr(fn)
+    module = getattr(fn, '__module__', '') or ''
+    return f'{module}.{name}' if module else name
+
+
+def run_message_interceptors(agent_id: str, content: str, messages: list,
+                             session_id: Optional[str] = None,
+                             with_sources: bool = False) -> list:
+    """Run all registered interceptors. Returns a flat list of message dicts to inject.
+
+    ``session_id`` is forwarded (as a keyword) to interceptors that accept it so
+    they can scope their state to the session that is running the turn.
+
+    ``with_sources`` switches the result to a list of ``(source_id, msg_dict)``
+    pairs so the caller can attribute each injection to the interceptor that
+    produced it (used to budget interceptor rejections per turn). ``source_id``
+    is the interceptor's ``module.function`` name. It defaults to False, which
+    keeps the historical return shape for every existing caller.
+    """
     injections = []
+
+    def _append(source_id, msg):
+        if with_sources:
+            injections.append((source_id, msg))
+        else:
+            injections.append(msg)
+
     for interceptor in list(_message_interceptors):
         try:
-            result = interceptor(agent_id, content, messages)
+            if _accepts_session_id(interceptor):
+                result = interceptor(agent_id, content, messages, session_id=session_id)
+            else:
+                result = interceptor(agent_id, content, messages)
             if not result:
                 continue
             inject = result.get('inject')
             if not inject:
                 continue
             _logger.debug("Interceptor injecting: %s", inject)
+            source_id = _interceptor_id(interceptor)
             if isinstance(inject, str):
-                injections.append({"role": "user", "content": inject})
+                _append(source_id, {"role": "user", "content": inject})
             elif isinstance(inject, list):
-                injections.extend(inject)
+                for msg in inject:
+                    _append(source_id, msg)
         except Exception:
             pass
     return injections
@@ -225,43 +272,6 @@ def get_turn_context(agent_id: str, session_id: str) -> list:
         except Exception:
             pass
     return results
-
-
-# ═══════════════════════════════════════════════════════════════════
-# Busy Message Provider Registry
-# ═══════════════════════════════════════════════════════════════════
-# Plugins can register a provider that returns a human-readable message explaining
-# why the agent is busy and cannot process the incoming session.
-#   provider(agent_id: str, agent_state) -> Optional[str]
-# Return a non-empty string to supply the message, or None to pass.
-# Last-registered provider wins (highest priority first via reversed list).
-
-_busy_message_providers: list = []
-
-
-def register_busy_message_provider(fn: Callable) -> None:
-    """Register a busy message provider."""
-    if fn not in _busy_message_providers:
-        _busy_message_providers.append(fn)
-
-
-def unregister_busy_message_provider(fn: Callable) -> None:
-    """Remove a previously registered busy message provider."""
-    if fn in _busy_message_providers:
-        _busy_message_providers.remove(fn)
-
-
-def get_busy_message(agent_id: str, agent_state) -> Optional[str]:
-    """Ask registered providers for a contextual busy rejection message.
-    Returns the first non-empty response (last registered = highest priority)."""
-    for provider in reversed(list(_busy_message_providers)):
-        try:
-            msg = provider(agent_id, agent_state)
-            if msg:
-                return msg
-        except Exception:
-            pass
-    return None
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -309,9 +319,16 @@ def should_suppress_builtin(agent_id: str, tool_name: str, tool_def: dict) -> bo
 #   suppressor(agent_id: str, tool_name: str) -> Optional[str]
 # Return a short human-readable reason to hide the tool, or None to keep it.
 # The first non-empty reason wins; a raising suppressor is logged and ignored so
-# a broken optional hook never hides a working tool.
+# a broken optional hook never hides a working tool. The exception is a tool in
+# _FAIL_CLOSED_TOOLS (ask_user): a crashed suppressor hides it, because a
+# question nobody can answer blocks the run, whereas a hidden question only
+# makes the agent decide for itself.
 
 _tool_suppressors: list = []
+
+_FAIL_CLOSED_TOOLS = frozenset({'ask_user'})
+_FAIL_CLOSED_REASON = ('the interactive-question policy hook failed, so it is unknown '
+                       'whether anyone can answer')
 
 
 def register_tool_suppressor(fn: Callable) -> None:
@@ -326,17 +343,29 @@ def unregister_tool_suppressor(fn: Callable) -> None:
         _tool_suppressors.remove(fn)
 
 
-def suppressed_tool_reason(agent_id: str, tool_name: str) -> Optional[str]:
+def suppressed_tool_reason(agent_id: str, tool_name: str,
+                           session_id: Optional[str] = None) -> Optional[str]:
     """Return the first reason a plugin gives for hiding *tool_name*.
 
     Suppressors run in registration order and the first non-empty reason wins,
     so a later plugin cannot widen access a safety-oriented plugin removed.
+    ``session_id`` is forwarded to suppressors that accept it, so a standing
+    reason can apply to one session of the agent without leaking to the rest.
     """
     for suppressor in list(_tool_suppressors):
         try:
-            reason = suppressor(agent_id, tool_name)
+            if _accepts_session_id(suppressor):
+                reason = suppressor(agent_id, tool_name, session_id=session_id)
+            else:
+                reason = suppressor(agent_id, tool_name)
         except Exception:
             _logger.exception("Plugin tool suppressor failed for %s", tool_name)
+            if tool_name in _FAIL_CLOSED_TOOLS:
+                # A crashed suppressor cannot say whether nobody is watching, and
+                # an unanswerable question card stalls the run indefinitely. Hide
+                # the tool instead: the worst case is that the agent decides on
+                # its own and keeps working.
+                return _FAIL_CLOSED_REASON
             continue
         if reason:
             return str(reason)

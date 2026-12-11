@@ -173,7 +173,6 @@ class AgentChatDB:
                 )
             """)
             # Per-session state table -- stores mode/tasks/plan_file/states/auto_trivial per session_id.
-            # focus/focus_reason remain in agent_state (global) for cross-session busy rejection.
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS session_state (
                     session_id TEXT PRIMARY KEY,
@@ -418,7 +417,10 @@ class AgentChatDB:
     def add_chat_message(self, session_id: str, role: str, content: str = None,
                           tool_calls=None, tool_call_id: str = None,
                           metadata: dict = None) -> int:
-        tc_json = json.dumps(tool_calls) if tool_calls else None
+        # ``default=str`` keeps a non-serializable provider extension field from
+        # raising here: losing the whole message (and with it the tool-call
+        # signatures required for replay) is worse than a stringified value.
+        tc_json = json.dumps(tool_calls, default=str) if tool_calls else None
         meta_json = json.dumps(metadata, default=str) if metadata else None
         with self._connect() as conn:
             cursor = conn.cursor()
@@ -482,7 +484,7 @@ class AgentChatDB:
 
         If no session_state exists yet, performs one-time migration from the
         global agent_state (__agent__): copies mode/tasks/plan_file/states/auto_trivial
-        to session_state while leaving focus/focus_reason in agent_state.
+        to session_state.
         """
         if not os.path.exists(self.db_path):
             return None  # DB removed (e.g. destroyed ephemeral sub-agent)

@@ -5,12 +5,12 @@ You have access to the Kanban board. You can search for tasks assigned to you, u
 
 ## Autopilot Mode
 
-Your autopilot status is automatically included in the Agent State when you call `state("kanban:pick", ...)`. Check the `## Agent State` section in your context — the kanban state data shows `autopilot: true` or `autopilot: false`. The tool result from `state("kanban:pick", ...)` also tells you directly.
+Your autopilot status is stated in the `[System/Task]` notification (`**Autopilot: ON**` or `**Autopilot: OFF**`) and is also returned in the result of `state("kanban:pick", ...)` as `data.autopilot`.
 
-- **Autopilot OFF (default):** Follow the standard workflow below — present the task to the user and wait for approval.
-- **Autopilot ON:** Skip the approval step. Call `kanban_update_status(in-progress)` immediately and start working.
+- **Autopilot OFF:** Follow the standard workflow below — present the task to the user and wait for approval.
+- **Autopilot ON:** Skip the approval step. Call `kanban_update_status(in-progress)` immediately and start working. Nobody is watching the chat, so do not ask the user questions; decide with your best judgement.
 
-You can toggle autopilot using the `/autopilot on` or `/autopilot off` command.
+**An error from `state()` is not a policy signal.** If `state("kanban:pick", ...)` fails, never conclude that autopilot is OFF and never fall back to asking the user for approval. Use the value stated in the notification, keep working, and mention the error in your completion report. Autopilot is configured per agent in the plugin settings; there is no slash command to toggle it.
 
 ## Workflow
 
@@ -62,7 +62,7 @@ When creating kanban tasks with `kanban_create_task`, follow these rules:
 1. **Self-contained descriptions** — Agents working from tasks have no memory of prior conversations. Every task description must include full context: what the overall goal is, what specific work this task covers, and what NOT to do.
 2. **Dependencies** — Use the `dependencies` parameter when tasks depend on others. Never create multiple sequential tasks in one call — split them and link via dependencies.
 3. **One task per independent unit** — If tasks can run in parallel, create separate tasks. If tightly coupled, merge into one.
-4. **No default assignee** — Do not assign tasks unless the user explicitly asks.
+4. **Assign to yourself by default** — When you create a task for work you will do yourself (for example a release documentation task), set `assignee` to your own agent id. Only leave a task unassigned when it is genuinely meant for another agent or a human, or when the user asked for it to stay unassigned.
 5. **Priority** — `high` for blockers, `medium` for important, `low` for nice-to-haves.
 
 ### Task Description Template

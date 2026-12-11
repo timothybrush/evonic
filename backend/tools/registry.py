@@ -49,6 +49,8 @@ class ToolRegistry:
         self._builtins['builtin:set_mode'] = _builtin_set_mode_factory
         self._builtins['builtin:update_tasks'] = _builtin_update_tasks_factory
         self._builtins['builtin:save_plan'] = _builtin_save_plan_factory
+        # Verified give-up on a /goal — exposed only while a goal is active
+        self._builtins['builtin:abandon_goal'] = _builtin_abandon_goal_factory
         # CMP session-path navigation — exposed only when agent_context['enable_cmp']
         self._builtins['builtin:switch_path'] = _builtin_switch_path_factory
         self._builtins['builtin:new_path'] = _builtin_new_path_factory
@@ -246,6 +248,30 @@ class ToolRegistry:
                     }
             skill_id = fn_to_skill.get(function_name)
             plugin_id = fn_to_plugin.get(function_name)
+            if not skill_id and not plugin_id:
+                # use_skill assigns lazy skill tools mid-turn, after the maps were built
+                for tid in ctx.get('assigned_tool_ids', []):
+                    parts = tid.split(':', 2)
+                    if len(parts) == 3 and parts[0] == 'skill' and parts[2] == function_name:
+                        skill_id = parts[1]
+                        break
+            # Learned-skill tools are scripts run through bash/runpy, never an
+            # in-process module. A global skill with the same id always wins.
+            if skill_id:
+                from backend import learned_skills
+                if learned_skills.is_learned(ctx, skill_id):
+                    if ms and ms.is_blocked('bash') is True:
+                        return {
+                            "error": (
+                                f"'{function_name}' is blocked in '{ms.mode}' mode. "
+                                "Present your plan to the user first, then call set_mode(mode='execute') "
+                                "after they approve."
+                            ),
+                            "blocked_by": "agent_state",
+                            "current_mode": ms.mode,
+                        }
+                    ctx['_skip_safety'] = agent_context.get('_skip_safety', False)
+                    return learned_skills.run_tool(ctx, skill_id, function_name, arguments)
             module = self._load_tool_module(function_name, skill_id=skill_id,
                                             plugin_id=plugin_id)
             if module is None:
@@ -273,6 +299,9 @@ class ToolRegistry:
         if builtin_id in ('builtin:switch_path', 'builtin:new_path',
                           'builtin:read_transcript', 'builtin:forget_memory'):
             return bool(agent_context.get('enable_cmp'))
+        if builtin_id == 'builtin:abandon_goal':
+            ms = agent_context.get('agent_state')
+            return bool(getattr(ms, 'active_goal', None))
         if builtin_id == 'builtin:switch_workplace':
             return bool(agent_context.get('workplace_switch_enabled'))
         return True
@@ -592,6 +621,49 @@ def _builtin_set_mode_factory(agent_context: dict):
         return ms.set_mode(
             arguments.get('mode', ''),
             reason=arguments.get('reason'),
+            session_id=agent_context.get('session_id'),
+            agent_id=agent_context.get('id'),
+        )
+
+    return tool_def, executor
+
+
+def _builtin_abandon_goal_factory(agent_context: dict):
+    """Factory for the built-in 'abandon_goal' tool (verified give-up on a /goal)."""
+    tool_def = {
+        "type": "function",
+        "function": {
+            "name": "abandon_goal",
+            "description": (
+                "Stop the active goal because it is genuinely impossible after real attempts. "
+                "The claim is verified: if it is rejected, keep working on the goal."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {
+                        "type": "string",
+                        "description": "Why the goal cannot be achieved."
+                    },
+                    "attempts": {
+                        "type": "string",
+                        "description": "What you tried and how each attempt failed."
+                    }
+                },
+                "required": ["reason", "attempts"]
+            }
+        }
+    }
+
+    def executor(arguments: dict) -> dict:
+        ms = agent_context.get('agent_state')
+        if ms is None or not getattr(ms, 'active_goal', None):
+            return {"error": "There is no active goal to abandon."}
+        from backend.goal_runtime import request_goal_abandonment
+        return request_goal_abandonment(
+            ms=ms,
+            reason=arguments.get('reason', ''),
+            attempts=arguments.get('attempts', ''),
             session_id=agent_context.get('session_id'),
             agent_id=agent_context.get('id'),
         )

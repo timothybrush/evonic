@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Callable, Tuple
 from concurrent.futures import ThreadPoolExecutor
 
+from backend.model_chain_vars import check_model_list, normalize_chains, parse_model_list, read_legacy_chain
 from backend.plugin_sdk import PluginSDK
 from backend.version import minimum_version_error
 from backend.zip_validator import copytree_ignore
@@ -110,8 +111,13 @@ class PluginManager:
         # Parsed-JSON cache keyed by path with mtime invalidation (tool-def
         # files are read on every agent context build via get_all_plugin_tool_defs).
         self._json_file_cache: Dict[str, tuple] = {}
+        # plugin_id -> (handler path, mtime at load). A handler edited after it was
+        # imported keeps running the old code until a reload/restart; this lets us say so.
+        self._loaded_handler_mtimes: Dict[str, Tuple[str, float]] = {}
+        self._stale_warned: Dict[str, float] = {}  # plugin_id -> on-disk mtime already warned about
         if load_plugins:
             self._load_all()
+            self._start_stale_watch()
 
     def _is_plugin_enabled(self, plugin_id: str) -> bool:
         """Check if a plugin is enabled. DB is authoritative; absent = disabled."""
@@ -126,6 +132,50 @@ class PluginManager:
         whether a plugin's tools may be used must ask this instead.
         """
         return self._is_plugin_enabled(plugin_id)
+
+    STALE_SCAN_INTERVAL = 60.0
+
+    def find_stale_plugins(self) -> List[Dict[str, Any]]:
+        """Plugins whose handler file on disk is newer than the module in memory."""
+        stale = []
+        for plugin_id, (path, loaded_mtime) in list(self._loaded_handler_mtimes.items()):
+            try:
+                disk_mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            if disk_mtime > loaded_mtime:
+                stale.append({'plugin_id': plugin_id, 'handler': path,
+                              'loaded_mtime': loaded_mtime, 'disk_mtime': disk_mtime})
+        return stale
+
+    def check_stale_plugins(self) -> List[Dict[str, Any]]:
+        """Log one WARNING per plugin edit that the running process has not picked up."""
+        stale = self.find_stale_plugins()
+        for item in stale:
+            pid = item['plugin_id']
+            if self._stale_warned.get(pid) == item['disk_mtime']:
+                continue
+            self._stale_warned[pid] = item['disk_mtime']
+            message = (f"Plugin '{pid}' handler on disk is newer than the loaded module "
+                       f"- reload or restart required for the change to take effect")
+            _logger.warning(message)
+            self.add_log(pid, 'warn', message)
+        return stale
+
+    def _start_stale_watch(self) -> None:
+        """Periodically run check_stale_plugins() on a daemon thread."""
+        import threading
+
+        def _loop():
+            import time as _time
+            while True:
+                _time.sleep(self.STALE_SCAN_INTERVAL)
+                try:
+                    self.check_stale_plugins()
+                except Exception:
+                    _logger.debug("Stale plugin scan failed", exc_info=True)
+
+        threading.Thread(target=_loop, name='plugin-stale-watch', daemon=True).start()
 
     def _load_all(self):
         """Load handlers from all enabled plugins at startup."""
@@ -175,6 +225,12 @@ class PluginManager:
             try:
                 # Load handler.py as a submodule of that package
                 module_name = f'{pkg_name}.handler'
+                try:
+                    # Recorded before exec so an edit landing mid-import still reads as stale.
+                    self._loaded_handler_mtimes[plugin_id] = (handler_path, os.path.getmtime(handler_path))
+                    self._stale_warned.pop(plugin_id, None)
+                except OSError:
+                    pass
                 spec = importlib.util.spec_from_file_location(module_name, handler_path)
                 module = importlib.util.module_from_spec(spec)
                 module.__package__ = pkg_name
@@ -311,6 +367,8 @@ class PluginManager:
         self._nav_cache = None  # covers reload (install/enable/disable) and uninstall
         self._agent_tabs_cache.clear()
         module = self._modules.pop(plugin_id, None)
+        self._loaded_handler_mtimes.pop(plugin_id, None)
+        self._stale_warned.pop(plugin_id, None)
         if module is not None:
             self._call_lifecycle_hook(plugin_id, module, 'on_disable')
         prefix = f'plugin_pkg_{plugin_id}_'
@@ -776,6 +834,24 @@ class PluginManager:
         except (json.JSONDecodeError, IOError):
             return None
 
+    def _installed_manifest(self, plugin_id: str) -> Optional[Dict[str, Any]]:
+        """Manifest of an existing installation, or None when nothing is installed.
+
+        A directory without a readable ``plugin.json`` is not an installation:
+        an interrupted install, or a working tree left behind by a branch
+        switch, can leave an empty shell behind. Such a leftover must not make
+        the next install fail with "already installed" — the caller replaces it.
+        """
+        manifest = self._read_manifest(plugin_id)
+        if manifest is None:
+            leftover = os.path.join(PLUGINS_DIR, plugin_id)
+            if os.path.isdir(leftover):
+                _logger.warning(
+                    "Replacing leftover plugin directory without a readable manifest: %s",
+                    leftover,
+                )
+        return manifest
+
     # ── Install / Uninstall ──
 
     def install_plugin(self, zip_path: str, force: bool = False) -> Dict[str, Any]:
@@ -810,7 +886,7 @@ class PluginManager:
             plugin_src = os.path.dirname(manifest_path)
             plugin_dest = os.path.join(PLUGINS_DIR, plugin_id)
 
-            if os.path.exists(plugin_dest) and not force:
+            if self._installed_manifest(plugin_id) and not force:
                 return {'error': f'Plugin "{plugin_id}" is already installed. Uninstall it first or use force to overwrite.'}
 
             if os.path.exists(plugin_dest):
@@ -844,7 +920,7 @@ class PluginManager:
         dest_norm = os.path.normpath(os.path.abspath(plugin_dest))
 
         if source_norm != dest_norm:
-            if os.path.exists(plugin_dest) and not force:
+            if self._installed_manifest(plugin_id) and not force:
                 return {'error': f'Plugin "{plugin_id}" is already installed. Uninstall it first or use force to overwrite.'}
             if os.path.exists(plugin_dest):
                 shutil.rmtree(plugin_dest)
@@ -942,9 +1018,16 @@ class PluginManager:
                         config[v['name']] = float(stored) if '.' in stored else int(stored)
                     except ValueError:
                         pass
+                elif var_type == 'model_list':
+                    try:
+                        config[v['name']] = parse_model_list(stored)
+                    except (ValueError, TypeError):
+                        config[v['name']] = []
                 else:
                     config[v['name']] = stored
 
+        read_legacy_chain(variables, config,
+                          lambda name: db.get_setting(f'plugin_config:{plugin_id}:{name}') is not None)
         return config
 
     def set_plugin_config(self, plugin_id: str, values: Dict[str, Any]) -> Dict[str, Any]:
@@ -969,6 +1052,8 @@ class PluginManager:
                     clean[name] = float(val) if '.' in str(val) else int(val)
                 elif var_type == 'boolean':
                     clean[name] = bool(val)
+                elif var_type == 'model_list':
+                    clean[name] = check_model_list(val, var_def)
                 else:
                     clean[name] = str(val)
             except (ValueError, TypeError):
@@ -979,9 +1064,12 @@ class PluginManager:
             if json_error:
                 return {'error': json_error}
 
+        normalize_chains(variables, clean)
+
         from models.db import db
         for name, val in clean.items():
-            db.set_setting(f'plugin_config:{plugin_id}:{name}', str(val))
+            db.set_setting(f'plugin_config:{plugin_id}:{name}',
+                           json.dumps(val) if isinstance(val, list) else str(val))
 
         self.reload_plugin(plugin_id)
         return {'success': True, 'config': self.get_plugin_config(plugin_id)}

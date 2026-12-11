@@ -68,7 +68,8 @@ window.settingsGeneral = {
                 classifierModelId: classifier ? classifier.model_id || "" : "",
                 cmpModelId: cmpModel ? cmpModel.model_id || "" : "",
                 taskDecisionProfile: this._profile(decisionProfiles.profiles, "agent.task_complexity"),
-                cmpDecisionProfile: this._profile(decisionProfiles.profiles, "agent.path_boundary"),
+                cmpDecisionProfile: this._profile(decisionProfiles.profiles, "cmp.path_route"),
+                taskRelevanceProfile: this._profile(decisionProfiles.profiles, "agent.task_relevance"),
             });
             const clsToggle = document.getElementById("task-classifier-toggle");
             if (clsToggle && classifier) clsToggle.checked = !!classifier.enabled;
@@ -118,6 +119,7 @@ window.settingsGeneral = {
         check("public-history-toggle", s.public_history);
         check("long-running-guard-toggle", s.long_running_guard_enabled);
         check("root-fs-scan-guard-toggle", s.root_fs_scan_guard_enabled);
+        check("polling-guard-toggle", s.polling_guard_enabled);
         check("message-wrapper-toggle", s.message_wrapper_enabled);
         check("whatsapp-safe-delivery-toggle", s.whatsapp_safe_delivery_enabled);
         check("whatsapp-natural-formatting-toggle", s.whatsapp_natural_formatting_enabled);
@@ -254,7 +256,12 @@ window.settingsGeneral = {
             });
         });
         document.getElementById("evonet-join-regenerate").addEventListener("click", async () => {
-            if (!confirm("Regenerate the join token? Scripts using the old token will stop working. Workplaces that already joined are not affected.")) return;
+            if (!(await showConfirm({
+                title: "Regenerate Join Token",
+                message: "Regenerate the join token? Scripts using the old token will stop working. Workplaces that already joined are not affected.",
+                confirmText: "Regenerate",
+                danger: true,
+            }))) return;
             try {
                 const data = await apiPost("/api/settings/evonet-join/regenerate", {});
                 if (!data || !data.success) throw new Error((data && data.error) || "Failed to regenerate");
@@ -331,6 +338,9 @@ window.settingsGeneral = {
         this._decisionChain = new ModelChain(root, {
             requireMain: false,
             mainEmptyText: "Not set",
+            // Only decision models belong in this chain; without it the picker
+            // lists chat LLMs that can never be selected.
+            kind: "decision",
             eligible: (model) => !!model.enabled && model.type === "decision",
             ineligibleLabel: "Not a decision model",
             onSave: async ({ mainId, fallbackIds }) => {
@@ -392,7 +402,8 @@ window.settingsGeneral = {
             classifierModelId: val("task-classifier-model-select"),
             cmpModelId: val("cmp-model-select"),
             taskDecisionProfile: this._profileFromSelect("agent.task_complexity", "task-classifier-decision-model-select"),
-            cmpDecisionProfile: this._profileFromSelect("agent.path_boundary", "cmp-decision-model-select"),
+            cmpDecisionProfile: this._profileFromSelect("cmp.path_route", "cmp-decision-model-select"),
+            taskRelevanceProfile: this._profileFromSelect("agent.task_relevance", "task-relevance-decision-model-select"),
         };
     },
 
@@ -436,6 +447,13 @@ window.settingsGeneral = {
             decisionCompatible,
             current.cmpDecisionProfile && current.cmpDecisionProfile.primary_model_id,
             "Use legacy CMP classifier",
+            "decision",
+        );
+        fill(
+            "task-relevance-decision-model-select",
+            decisionCompatible,
+            current.taskRelevanceProfile && current.taskRelevanceProfile.primary_model_id,
+            "Never clear tasks automatically",
             "decision",
         );
         const chain = this._getModelChain();
@@ -526,7 +544,8 @@ window.settingsGeneral = {
             });
         };
         bindDecisionProfileSelect("agent.task_complexity", "task-classifier-decision-model-select");
-        bindDecisionProfileSelect("agent.path_boundary", "cmp-decision-model-select");
+        bindDecisionProfileSelect("cmp.path_route", "cmp-decision-model-select");
+        bindDecisionProfileSelect("agent.task_relevance", "task-relevance-decision-model-select");
 
         // Public history: guarded by an explicit confirm modal when enabling
         AutoSave.registerGuard("public_history", (enabling) => {

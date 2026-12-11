@@ -667,6 +667,79 @@ def api_set_agent_skills(agent_id):
     })
 
 
+# ==================== Agent Learned Skills API ====================
+
+@agents_bp.route('/api/agents/<agent_id>/learned-skills', methods=['GET'])
+def api_get_agent_learned_skills(agent_id):
+    from backend import learned_skills
+    return jsonify({'skills': learned_skills.list_skills({'id': agent_id}, include_invalid=True)})
+
+
+@agents_bp.route('/api/agents/<agent_id>/learned-skills/<skill_id>', methods=['GET'])
+def api_get_agent_learned_skill(agent_id, skill_id):
+    from backend import learned_skills
+    skill = learned_skills.get_skill({'id': agent_id}, skill_id)
+    if not skill:
+        return jsonify({'error': learned_skills.validate({'id': agent_id}, skill_id)}), 404
+    return jsonify({'skill': skill})
+
+
+@agents_bp.route('/api/agents/<agent_id>/learned-skills/<skill_id>', methods=['DELETE'])
+def api_delete_agent_learned_skill(agent_id, skill_id):
+    from backend import learned_skills
+    if not learned_skills.delete_skill({'id': agent_id}, skill_id):
+        return jsonify({'error': f"Learned skill '{skill_id}' not found."}), 404
+    return jsonify({'success': True})
+
+
+@agents_bp.route('/api/agents/<agent_id>/learned-skills/<skill_id>/enabled', methods=['PUT'])
+def api_set_agent_learned_skill_enabled(agent_id, skill_id):
+    from backend import learned_skills
+    enabled = bool((request.get_json(silent=True) or {}).get('enabled'))
+    if not learned_skills.set_skill_enabled({'id': agent_id}, skill_id, enabled):
+        return jsonify({'error': f"Learned skill '{skill_id}' not found."}), 404
+    return jsonify({'success': True, 'enabled': enabled})
+
+
+@agents_bp.route('/api/agents/<agent_id>/learned-skills/<skill_id>/export', methods=['GET'])
+def api_export_agent_learned_skill(agent_id, skill_id):
+    import io
+    import tempfile
+    from flask import send_file
+    from backend import learned_skills
+    with tempfile.NamedTemporaryFile(suffix='.zip') as tmp:
+        if not learned_skills.export_zip({'id': agent_id}, skill_id, tmp.name):
+            return jsonify({'error': f"Learned skill '{skill_id}' not found."}), 404
+        buf = io.BytesIO(tmp.read())
+    return send_file(buf, mimetype='application/zip', as_attachment=True,
+                     download_name=f'{skill_id}.zip')
+
+
+@agents_bp.route('/api/agents/<agent_id>/learned-skills/import', methods=['POST'])
+def api_import_agent_learned_skill(agent_id):
+    import tempfile
+    from backend import learned_skills
+    from backend.zip_validator import MAX_UPLOAD_BYTES
+    if not db.get_agent(agent_id):
+        return jsonify({'error': 'Agent not found'}), 404
+    file = request.files.get('file')
+    if not file or not file.filename or not file.filename.endswith('.zip'):
+        return jsonify({'error': 'File must be a .zip'}), 400
+    if request.content_length and request.content_length > MAX_UPLOAD_BYTES:
+        return jsonify({'error': f'Upload too large. Maximum is {MAX_UPLOAD_BYTES // 1024 // 1024} MB.'}), 413
+    with tempfile.NamedTemporaryFile(suffix='.zip', delete=False) as tmp:
+        file.save(tmp.name)
+        tmp_path = tmp.name
+    try:
+        force = request.form.get('force', '').lower() in ('true', '1', 'yes')
+        result = learned_skills.import_zip({'id': agent_id}, tmp_path, force=force)
+    finally:
+        os.unlink(tmp_path)
+    if 'error' in result:
+        return jsonify(result), 409 if result.get('exists') else 400
+    return jsonify(result)
+
+
 # ==================== Agent Variables API ====================
 
 @agents_bp.route('/api/agents/<agent_id>/variables', methods=['GET'])
@@ -1385,6 +1458,8 @@ def api_channel_debug_listen(agent_id, channel_id):
 
     event_stream.on('whatsapp_inbound', handler)
 
+    db.close()
+
     def generate():
         yield (
             'event: connected\n'
@@ -2049,8 +2124,12 @@ def api_chat_session_models(agent_id):
         except (ValueError, TypeError):
             data = {}
         override_id = data.get('model_override_id') if isinstance(data, dict) else None
-    primary = db.get_agent_model(agent_id)
-    agent = db.get_agent(agent_id) or {}
+    from backend.subagent_manager import subagent_manager
+    sub_cfg = subagent_manager.get(agent_id)
+    primary = _rowless_agent_model(agent_id, sub_cfg) if sub_cfg else db.get_agent_model(agent_id)
+    # In-memory agents have no row; their config carries the model/fallback
+    # inherited from the parent at spawn time.
+    agent = sub_cfg or db.get_agent(agent_id) or {}
     fallback = db.get_model_by_id(agent['fallback_model_id']) if agent.get('fallback_model_id') else None
     providers = {p['id']: p.get('name', p['id']) for p in db.get_providers()}
     models = []
@@ -2078,7 +2157,8 @@ def api_chat_set_session_model(agent_id):
     model_id = body.get('model_id') or None
     if not session_id:
         return jsonify({'success': False, 'error': 'session_id is required'}), 400
-    if not db.get_agent(agent_id):
+    from backend.subagent_manager import subagent_manager
+    if not db.get_agent(agent_id) and not subagent_manager.is_subagent(agent_id):
         return jsonify({'success': False, 'error': 'Agent not found'}), 404
     if model_id:
         m = db.get_model_by_id(model_id)
@@ -2099,11 +2179,37 @@ def api_chat_set_session_model(agent_id):
     return jsonify({'success': True, 'override_id': model_id})
 
 
+def _rowless_agent_model(agent_id: str, cfg: Dict[str, Any]):
+    """Primary model row an in-memory (row-less) agent actually runs with.
+
+    Sub-agents, explorers and simulations have no ``agents`` row, so
+    ``db.get_agent_model`` falls back to the global default model and would
+    mislabel the Agent State badge. Mirror the runtime's resolution: explorers
+    and simulations use their configured model, while a normal sub-agent
+    inherits the parent's model copied into its config at spawn time.
+    """
+    from backend.agent_runtime import explorer as _explorer
+    from backend.agent_runtime import simulation_spec as _sim
+    if _explorer.is_explorer(cfg):
+        return _explorer.primary_model(cfg) or db.get_agent_model(agent_id)
+    if _sim.is_simulation(cfg):
+        return _sim.model(cfg, agent_id) or db.get_agent_model(agent_id)
+    model_id = cfg.get('model_id')
+    if model_id:
+        model = db.get_model_by_id(model_id)
+        if model:
+            return model
+    parent_id = cfg.get('parent_id')
+    if parent_id and parent_id != agent_id:
+        return db.get_agent_model(parent_id)
+    return db.get_agent_model(agent_id)
+
+
 @agents_bp.route('/api/agents/<agent_id>/chat/state', methods=['GET'])
 def api_chat_agent_state(agent_id):
     """Return merged agent state (global + per-session fields).
 
-    Global fields (focus, focus_reason) come from agent_state.
+    Global fields come from agent_state.
     Per-session fields (mode, tasks, plan_file, states, auto_trivial) come from
     session_state when ?session_id= is passed — matching how _restore_agent_state
     and _persist_agent_state_split work in the runtime.
@@ -2183,8 +2289,8 @@ def api_chat_agent_state(agent_id):
                 'is_fallback': True,
                 'id': fb_id,
             }
-        if _is_explorer:
-            prim_model = _explorer.primary_model(_sub_cfg) or db.get_agent_model(agent_id)
+        if _sub_cfg is not None:
+            prim_model = _rowless_agent_model(agent_id, _sub_cfg)
         else:
             prim_model = db.get_agent_model(agent_id)
         if prim_model:
@@ -2203,8 +2309,6 @@ def api_chat_agent_state(agent_id):
             'tasks': state.tasks,
             'plan_file': state.plan_file,
             'states': state.states,
-            'focus': state.focus,
-            'focus_reason': state.focus_reason,
             # Goal state is session-scoped and intentionally compact. Expose the
             # bounded title/summary so the Session State panel can show that work
             # is still evaluated against a goal without rendering the raw request.
@@ -2217,8 +2321,7 @@ def api_chat_agent_state(agent_id):
             try:
                 from backend.agent_runtime.cmp.render import render_map
                 from backend.agent_runtime.cmp.compactor import (
-                    card_token_estimate, path_llm_token_estimate,
-                    path_token_estimate)
+                    card_token_estimate, path_token_estimates)
                 from models.chatlog import chatlog_manager
                 agent_row = db.get_agent(agent_id)
                 agent_name = (agent_row or {}).get('name') or agent_id.replace('_', ' ').title()
@@ -2229,8 +2332,8 @@ def api_chat_agent_state(agent_id):
                             ('id', 'title', 'status', 'action', 'goal', 'outcome',
                              'key_facts', 'artifacts', 'depends_on', 'last_active',
                              'state_since', 'tags')}
-                    card['tokens'] = path_token_estimate(_cmp_chatlog, p)
-                    card['llm_tokens'] = path_llm_token_estimate(_cmp_chatlog, p)
+                    card['tokens'], card['llm_tokens'] = \
+                        path_token_estimates(_cmp_chatlog, p)
                     card['card_tokens'] = card_token_estimate(p)
                     _path_cards.append(card)
                 payload['cmp'] = {
@@ -2246,10 +2349,10 @@ def api_chat_agent_state(agent_id):
                     'Unable to build CMP state payload for agent_id=%s session_id=%s',
                     agent_id, session_id)
                 payload['cmp_error'] = 'CMP details are temporarily unavailable.'
-    elif _is_explorer:
-        # Minimal state, but still surface the explorer's model badge.
+    elif _sub_cfg is not None:
+        # Minimal state, but still surface the in-memory agent's model badge.
         payload = {
-            'mode': 'execute',
+            'mode': 'execute' if _is_explorer else None,
             'active_model': _resolve_active_model(),
             'loaded_skills': loaded_skills,
         }
@@ -2559,6 +2662,129 @@ def api_bg_job_log(agent_id):
         })
     except Exception as e:
         return jsonify({'error': str(e)}), 500
+
+
+@agents_bp.route('/api/agents/<agent_id>/bg-job/stop', methods=['POST'])
+def api_bg_job_stop(agent_id):
+    """Stop one running background job from the UI.
+
+    Body: {job_id, session_id, notify}
+      notify=true  -> the agent is notified that the user stopped the process
+      notify=false -> silent stop
+    Monitors watching the stopped job are ALWAYS detached, so a monitor left
+    attached cannot fire an "ended" report about a deliberate kill.
+    """
+    data = request.get_json(silent=True) or {}
+    job_id = (data.get('job_id') or '').strip()
+    session_id = (data.get('session_id') or '').strip()
+    notify = bool(data.get('notify'))
+    if not job_id or not session_id:
+        return jsonify({'error': 'job_id and session_id are required'}), 400
+
+    from backend.agent_runtime.background_jobs import background_jobs
+    job = background_jobs.get(job_id)
+    if not job or job.session_id != session_id:
+        return jsonify({'error': 'Job not found in this session'}), 404
+    if job.status != 'running':
+        return jsonify({'error': f'Job is not running (status: {job.status})'}), 409
+
+    agent = db.get_agent(agent_id)
+    if not agent:
+        return jsonify({'error': 'Agent not found'}), 404
+
+    from backend.tools.lib.exec_backend import registry
+    # Same spawn-time snapshot overlay the log route uses, so the stop command
+    # reaches the IDENTICAL sandbox that owns the process.
+    backend_context = {**agent, 'agent_id': agent_id, **(job.backend_ctx or {})}
+    try:
+        backend = registry.get_backend(session_id, backend_context)
+    except Exception as e:
+        logger.warning('bg-job stop: backend resolve failed: %s', e)
+        return jsonify({'error': 'Could not reach the execution backend'}), 502
+
+    stopped = background_jobs.stop_job(job_id, lambda script: backend.run_bash(script, 15, {}))
+    if not stopped:
+        return jsonify({'error': 'Failed to stop the job'}), 502
+
+    detached = []
+    try:
+        from backend.agent_runtime import monitors
+        detached = monitors.detach_for_jobs(agent_id, session_id, [job_id])
+    except Exception as e:
+        logger.warning('bg-job stop: monitor auto-detach failed: %s', e)
+
+    notified = False
+    if notify:
+        try:
+            from backend.agent_runtime.notifier import notify_agent
+            cmd = ' '.join((job.command or '').split())[:200]
+            extra = (f" Related monitor(s) {', '.join(detached)} were detached too."
+                     if detached else "")
+            notify_agent(
+                agent_id=agent_id,
+                tag='SYSTEM/BACKGROUND',
+                message=(f"The user stopped your background process `{job_id}` "
+                         f"(`{cmd}`) from the UI. It will not continue." + extra +
+                         " Do not wait for its result; continue with whatever "
+                         "remains of your task."),
+                session_id=session_id,
+                trigger_llm=True,
+                dedup=False,
+            )
+            notified = True
+        except Exception as e:
+            logger.warning('bg-job stop: notify failed: %s', e)
+
+    return jsonify({'success': True, 'job_id': job_id, 'status': 'stopped',
+                    'detached_monitors': detached, 'notified': notified})
+
+
+@agents_bp.route('/api/agents/<agent_id>/monitor/detach', methods=['POST'])
+def api_monitor_detach(agent_id):
+    """Detach a monitor from the UI. Body: {monitor_id, session_id?, notify}.
+
+    Detaching only stops the watching — the watched background process keeps
+    running. notify=true tells the agent; notify=false detaches silently.
+    """
+    data = request.get_json(silent=True) or {}
+    monitor_id = (data.get('monitor_id') or '').strip()
+    session_id = (data.get('session_id') or '').strip()
+    notify = bool(data.get('notify'))
+    if not monitor_id:
+        return jsonify({'error': 'monitor_id is required'}), 400
+
+    from backend.agent_runtime import monitors
+    active = monitors.list_for_session(agent_id, session_id)
+    match = next((m for m in active if m['monitor_id'] == monitor_id), None)
+    if not match:
+        return jsonify({'error': 'Monitor not found in this session'}), 404
+
+    res = monitors.detach(agent_id, monitor_id)
+    if res.get('error'):
+        return jsonify({'error': res['error']}), 400
+
+    notified = False
+    if notify:
+        try:
+            from backend.agent_runtime.notifier import notify_agent
+            watching = match.get('watching') or ''
+            notify_agent(
+                agent_id=agent_id,
+                tag='SYSTEM/MONITOR',
+                message=(f"The user detached your monitor `{monitor_id}`"
+                         + (f" (watching `{watching}`)" if watching else "")
+                         + " from the UI. You will not be notified about it "
+                           "anymore. The watched process itself keeps running "
+                           "— only the watching stopped."),
+                session_id=session_id or None,
+                trigger_llm=True,
+                dedup=False,
+            )
+            notified = True
+        except Exception as e:
+            logger.warning('monitor detach: notify failed: %s', e)
+
+    return jsonify({'success': True, 'monitor_id': monitor_id, 'notified': notified})
 
 
 @agents_bp.route('/api/agents/<agent_id>/chat/clear', methods=['POST'])

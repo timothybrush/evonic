@@ -540,6 +540,14 @@ class SchemaMixin:
             except sqlite3.OperationalError:
                 pass
 
+            # Migration: ordered per-agent fallback chain (JSON list of model
+            # ids). fallback_model_id stays the mirror of its first entry so
+            # older readers keep working.
+            try:
+                cursor.execute("ALTER TABLE agents ADD COLUMN fallback_model_ids TEXT")
+            except sqlite3.OperationalError:
+                pass
+
             # Migration: add model_id (renamed from default_model_id for clarity)
             try:
                 cursor.execute("ALTER TABLE agents ADD COLUMN model_id TEXT")
@@ -953,6 +961,14 @@ class SchemaMixin:
                         "",
                         "",
                     ),
+                    (
+                        "antigravity",
+                        "Antigravity (agy CLI)",
+                        "",
+                        "agy_cli",
+                        "",
+                        "",
+                    ),
                 ],
             )
             # Evonic no longer stores or uses Claude OAuth tokens. Drop any
@@ -1263,6 +1279,12 @@ class SchemaMixin:
                 cursor.execute("DELETE FROM app_settings WHERE key = 'plugin_enabled:ask_user'")
             except sqlite3.OperationalError:
                 pass
+            # Migration: add learned_skills_enabled column (1 = the agent may write
+            # and use its own learned skills; see backend/learned_skills.py)
+            try:
+                cursor.execute("ALTER TABLE agents ADD COLUMN learned_skills_enabled BOOLEAN DEFAULT 0")
+            except sqlite3.OperationalError:
+                pass
             # Migration: move assignments of renamed tools to their new id
             # TODO(cleanup): obsolete together with LEGACY_TOOL_IDS entries; remove when it is empty.
             for old_id, new_id in LEGACY_TOOL_IDS.items():
@@ -1546,13 +1568,23 @@ class SchemaMixin:
                     }]}, sort_keys=True, separators=(",", ":")),
                 ),
                 (
-                    "agent.path_boundary",
-                    "Path Detection (CMP)",
-                    "Determines whether a bounded incoming request belongs to the current task path.",
-                    json.dumps({"version": "decision-schema/v1", "fields": [{
-                        "key": "belongs_to_current", "kind": "boolean",
-                        "description": "Whether the incoming request belongs to the current task path.",
-                    }]}, sort_keys=True, separators=(",", ":")),
+                    "cmp.path_route",
+                    "Path Routing (CMP)",
+                    "Routes an incoming message to the active path, a previous path, or a new branch of the session path map.",
+                    json.dumps({"version": "decision-schema/v1", "fields": [
+                        {"key": "route", "kind": "choice",
+                         "description": "Where the new message goes: keep working the active path, resume another path, "
+                                        "start a new deliverable that consumes another path, or start an unrelated one.",
+                         "choices": ["continue", "return", "dep_branch", "indep_branch"]},
+                        {"key": "target", "kind": "choice",
+                         "description": "The candidate slot the route points to: the path to resume (return) or the path "
+                                        "the new deliverable consumes (dep_branch). none when the route needs no target.",
+                         "choices": ["none"] + [f"p{i}" for i in range(1, 9)]},
+                        {"key": "reference", "kind": "choice",
+                         "description": "A non-active candidate slot whose stored facts the message asks about or recaps, "
+                                        "or none.",
+                         "choices": ["none"] + [f"p{i}" for i in range(1, 9)]},
+                    ]}, sort_keys=True, separators=(",", ":")),
                 ),
             )
             cursor.executemany(
@@ -1562,6 +1594,183 @@ class SchemaMixin:
                     fallback_model_id, timeout_ms, retry_limit, minimum_confidence
                 ) VALUES (?, ?, ?, 0, 'off', 'decision-schema/v1', '1', ?, '', NULL, 3000, 0, 0.0)""",
                 builtin_agent_profiles,
+            )
+            # CMP routing replaced the narrower agent.path_boundary veto: an
+            # installation that had a model assigned there keeps it, and the
+            # retired row is dropped so the copy happens once.
+            cursor.execute(
+                """UPDATE decision_profiles SET
+                       enabled = (SELECT enabled FROM decision_profiles WHERE profile_key = 'agent.path_boundary'),
+                       mode = (SELECT mode FROM decision_profiles WHERE profile_key = 'agent.path_boundary'),
+                       primary_model_id = (SELECT primary_model_id FROM decision_profiles WHERE profile_key = 'agent.path_boundary'),
+                       fallback_model_ids_json = (SELECT fallback_model_ids_json FROM decision_profiles WHERE profile_key = 'agent.path_boundary')
+                   WHERE profile_key = 'cmp.path_route' AND mode = 'off' AND primary_model_id = ''
+                     AND EXISTS (SELECT 1 FROM decision_profiles
+                                 WHERE profile_key = 'agent.path_boundary' AND primary_model_id != '')"""
+            )
+            cursor.execute("DELETE FROM decision_profiles WHERE profile_key = 'agent.path_boundary'")
+            # The learned-skill gate is active from the start: it names no model
+            # and runs on the default decision models (System > General >
+            # Models & Routing). Until those are set it has no effect and the
+            # skill learner falls back to its own heuristic.
+            cursor.execute(
+                """INSERT OR IGNORE INTO decision_profiles (
+                    profile_key, display_name, description, enabled, mode,
+                    schema_version, policy_version, schema_json, primary_model_id,
+                    fallback_model_id, timeout_ms, retry_limit, minimum_confidence
+                ) VALUES (?, ?, ?, 1, 'enforce', 'decision-schema/v1', '1', ?, '', NULL, 15000, 0, 0.0)""",
+                (
+                    "agent.skill_worthiness",
+                    "Learned Skill Gate",
+                    "Decides whether a finished turn is worth keeping as a learned skill for the agent.",
+                    json.dumps({"version": "decision-schema/v1", "fields": [{
+                        "key": "action", "kind": "choice",
+                        "description": "Whether the finished turn is worth keeping as a reusable learned skill: "
+                                       "create a new one, update an existing one, or skip.",
+                        "choices": ["skip", "create", "update"],
+                    }]}, sort_keys=True, separators=(",", ":")),
+                ),
+            )
+            from backend.agent_decisions import BUILTIN_DECISION_SPECS
+            # SSH guard (DMSS complement for bash/runpy): enabled from the start
+            # but names no model, so it runs on the default decision models and
+            # does nothing until one is available. minimum_confidence stays 0.0 on
+            # purpose: the pipeline weighs its answers by confidence itself.
+            cursor.execute(
+                """INSERT OR IGNORE INTO decision_profiles (
+                    profile_key, display_name, description, enabled, mode,
+                    schema_version, policy_version, schema_json, primary_model_id,
+                    fallback_model_id, timeout_ms, retry_limit, minimum_confidence
+                ) VALUES (?, ?, ?, 1, 'enforce', 'decision-schema/v1', '1', ?, '', NULL, 3000, 0, 0.0)""",
+                (
+                    "safety.ssh_guard",
+                    "SSH Guard",
+                    "Detects bash and Python commands that read or overwrite files inside the ~/.ssh directory, including obfuscated or indirect paths the HMADS patterns miss.",
+                    json.dumps(BUILTIN_DECISION_SPECS["safety.ssh_guard"].schema,
+                               sort_keys=True, separators=(",", ":")),
+                ),
+            )
+            # Renamed twice (safety.ssh_read, then ssh.guard): carry an existing
+            # row's configuration over once, newest name last so it wins, then drop it.
+            for old_key in ("safety.ssh_read", "ssh.guard"):
+                cursor.execute(
+                    """UPDATE decision_profiles SET
+                           enabled = (SELECT enabled FROM decision_profiles WHERE profile_key = ?1),
+                           mode = (SELECT mode FROM decision_profiles WHERE profile_key = ?1),
+                           primary_model_id = (SELECT primary_model_id FROM decision_profiles WHERE profile_key = ?1),
+                           fallback_model_id = (SELECT fallback_model_id FROM decision_profiles WHERE profile_key = ?1),
+                           fallback_model_ids_json = (SELECT fallback_model_ids_json FROM decision_profiles WHERE profile_key = ?1),
+                           timeout_ms = (SELECT timeout_ms FROM decision_profiles WHERE profile_key = ?1),
+                           retry_limit = (SELECT retry_limit FROM decision_profiles WHERE profile_key = ?1),
+                           sample_input_json = (SELECT sample_input_json FROM decision_profiles WHERE profile_key = ?1)
+                       WHERE profile_key = 'safety.ssh_guard'
+                         AND EXISTS (SELECT 1 FROM decision_profiles WHERE profile_key = ?1)""",
+                    (old_key,),
+                )
+                cursor.execute("DELETE FROM decision_profiles WHERE profile_key = ?", (old_key,))
+            # Verifies an agent's claim that its /goal is unachievable. Active from
+            # the start on the default decision models; until those are set the
+            # goal evaluator's LLM verifier is used instead.
+            cursor.execute(
+                """INSERT OR IGNORE INTO decision_profiles (
+                    profile_key, display_name, description, enabled, mode,
+                    schema_version, policy_version, schema_json, primary_model_id,
+                    fallback_model_id, timeout_ms, retry_limit, minimum_confidence
+                ) VALUES (?, ?, ?, 1, 'enforce', 'decision-schema/v1', '1', ?, '', NULL, 15000, 0, 0.0)""",
+                (
+                    "agent.goal_abandonment",
+                    "Goal Abandonment Check",
+                    "Verifies an agent's claim that its active goal is unachievable before the goal is stopped.",
+                    json.dumps({"version": "decision-schema/v1", "fields": [{
+                        "key": "verdict", "kind": "choice",
+                        "description": "Whether the agent's claim that the goal is unachievable is justified by concrete evidence.",
+                        "choices": ["accept", "reject"],
+                    }]}, sort_keys=True, separators=(",", ":")),
+                ),
+            )
+
+            # The two remaining built-ins, so every built-in shows on the Profiles
+            # page. Both start disabled/off: goal completion keeps the goal
+            # evaluator's LLM, and safety.command (policy decim/v1) leaves DMSS on
+            # its decim_safety.* settings until an administrator enables it.
+            cursor.executemany(
+                """INSERT OR IGNORE INTO decision_profiles (
+                    profile_key, display_name, description, enabled, mode,
+                    schema_version, policy_version, schema_json, primary_model_id,
+                    fallback_model_id, timeout_ms, retry_limit, minimum_confidence
+                ) VALUES (?, ?, ?, 0, 'off', 'decision-schema/v1', ?, ?, '', NULL, ?, 0, ?)""",
+                (
+                    (
+                        "agent.goal_completion",
+                        "Goal Completion Check",
+                        "Decides whether an agent's active goal is complete, should continue, or is blocked.",
+                        "1",
+                        json.dumps({"version": "decision-schema/v1", "fields": [{
+                            "key": "decision", "kind": "choice",
+                            "description": "Whether the explicitly supplied goal is complete, should continue, or is blocked.",
+                            "choices": ["complete", "continue", "blocked"],
+                        }]}, sort_keys=True, separators=(",", ":")),
+                        3000, 0.0,
+                    ),
+                    (
+                        "safety.command",
+                        "Command Safety",
+                        "Classifies a synthetic command for DMSS; it never executes commands or tools.",
+                        "decim/v1",
+                        json.dumps({"version": "decision-schema/v1", "fields": [{
+                            "key": "decision", "kind": "choice", "description": "DMSS safety disposition.",
+                            "choices": ["allow", "review", "block"],
+                        }]}, sort_keys=True, separators=(",", ":")),
+                        3000, 0.9,
+                    ),
+                ),
+            )
+
+            # The SSH guard's definition changed (wording, then a second measure).
+            # Built-in definitions are read-only, so existing rows are brought in line.
+            ssh_schema = json.dumps(BUILTIN_DECISION_SPECS["safety.ssh_guard"].schema,
+                                    sort_keys=True, separators=(",", ":"))
+            cursor.execute(
+                "UPDATE decision_profiles SET schema_json = ?, revision = revision + 1 "
+                "WHERE profile_key = 'safety.ssh_guard' AND schema_json != ?",
+                (ssh_schema, ssh_schema),
+            )
+
+            # Clears an execute-mode task list that the user's new message has moved
+            # away from. Destructive, so opt-in: disabled/off until a model is chosen.
+            cursor.execute(
+                """INSERT OR IGNORE INTO decision_profiles (
+                    profile_key, display_name, description, enabled, mode,
+                    schema_version, policy_version, schema_json, primary_model_id,
+                    fallback_model_id, timeout_ms, retry_limit, minimum_confidence
+                ) VALUES (?, ?, ?, 0, 'off', 'decision-schema/v1', '1', ?, '', NULL, 3000, 0, 0.0)""",
+                (
+                    "agent.task_relevance",
+                    "Task Plan Relevance",
+                    "Decides whether an agent's open task list still fits the user's new message, or should be cleared because the conversation moved on.",
+                    json.dumps({"version": "decision-schema/v1", "fields": [{
+                        "key": "action", "kind": "choice",
+                        "description": "Whether the agent's open task list still fits the user's new message. "
+                                       "Answer clear ONLY when the message clearly moves to unrelated work. "
+                                       "Follow-ups, extensions, corrections, questions about the work and approvals "
+                                       "keep it. Wrongly clearing a live plan is worse than keeping a stale one.",
+                        "choices": ["keep", "clear"],
+                    }]}, sort_keys=True, separators=(",", ":")),
+                ),
+            )
+
+            # Playground sample inputs for the profiles added with the built-in
+            # decision work. The presets live next to each profile's spec; IS NULL
+            # keeps the backfill idempotent and never overwrites an edited sample.
+            from backend.dmss_decision_profile import SAFETY_COMMAND_SPEC
+            samples = {key: BUILTIN_DECISION_SPECS[key].playground_preset
+                       for key in ("cmp.path_route", "safety.ssh_guard", "agent.task_relevance",
+                                   "agent.goal_completion")}
+            samples["safety.command"] = SAFETY_COMMAND_SPEC["playground_preset"]
+            cursor.executemany(
+                "UPDATE decision_profiles SET sample_input_json = ? "
+                "WHERE profile_key = ? AND sample_input_json IS NULL",
+                [(json.dumps(sample, ensure_ascii=False), key) for key, sample in samples.items()],
             )
 
             # Decision Activity holds diagnostic metadata and, unless switched off, the

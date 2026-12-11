@@ -387,6 +387,28 @@ def detach(agent_id: str, monitor_id: str) -> dict:
     return {"status": "detached", "monitor_id": monitor_id}
 
 
+def detach_for_jobs(agent_id: str, session_id: str, job_ids) -> list:
+    """Detach every monitor watching any of ``job_ids``. Returns monitor ids.
+
+    Used when jobs are stopped from outside the agent (UI stop, ``/stop``):
+    a monitor left attached would fire an "ended" notification about a
+    process the user deliberately killed.
+    """
+    wanted = {jid for jid in (job_ids or ()) if jid}
+    if not wanted or not agent_id:
+        return []
+    detached = []
+    for m in list_for_session(agent_id, session_id):
+        if m.get("job_id") in wanted:
+            res = detach(agent_id, m["monitor_id"])
+            if not res.get("error"):
+                detached.append(m["monitor_id"])
+            else:
+                _logger.warning("[monitor] auto-detach failed for %s: %s",
+                                m["monitor_id"], res.get("error"))
+    return detached
+
+
 # ---------------------------------------------------------------------------
 # Poll tick (called by the scheduler)
 # ---------------------------------------------------------------------------
@@ -492,8 +514,11 @@ def _notify(action_config: dict, state: str, detail: str, tail: str = "") -> Non
     body = [
         headline,
         "",
-        "There is no user message to answer; report this proactively. The "
-        "monitor has already been removed, so no cleanup is needed.",
+        "There is no user message to answer, and the monitor has already been "
+        "removed, so no cleanup is needed. If the task you were working on is "
+        "still unfinished, continue it now with your tools — do not stop at a "
+        "status report. Report to the user only when the work is done or you "
+        "are genuinely blocked.",
     ]
     if note:
         body.append(f"\nYou attached it with the note: {note}")
@@ -502,15 +527,17 @@ def _notify(action_config: dict, state: str, detail: str, tail: str = "") -> Non
     if tail:
         body.append(f"\nLast output:\n```\n{tail[-_TAIL_CHARS:]}\n```")
     body.append(
-        "\nFollow up appropriately: verify or summarize the outcome for the "
-        "user concisely. If it failed, note the likely cause and a next step."
+        "\nThen verify the outcome: state what actually happened, and if it "
+        "failed, note the likely cause and the next step."
     )
 
     try:
         from backend.agent_runtime.notifier import notify_agent
         notify_agent(
             agent_id=action_config.get("agent_id"),
-            tag="MONITOR",
+            # "[SYSTEM/MONITOR]" makes the chat UI render the notification with
+            # system styling instead of the indigo user bubble.
+            tag="SYSTEM/MONITOR",
             message="\n".join(body),
             external_user_id=action_config.get("external_user_id"),
             channel_id=action_config.get("channel_id"),

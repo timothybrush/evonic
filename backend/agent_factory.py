@@ -108,6 +108,7 @@ from backend.agent_portability import (
     SUBAGENT_ID_RE,
     VARIABLE_KEY_RE,
 )
+from backend.default_kb import DEFAULT_KB_FILES as _DEFAULT_KB_FILES
 from backend.reasoning_effort import InvalidReasoningEffort, normalize_reasoning_effort
 from models.boolean import normalize_bool
 
@@ -141,13 +142,10 @@ _MAX_ID_LENGTH = 64
 _MAX_DERIVED_ID_ATTEMPTS = 50
 
 #: Default knowledge-base files copied into every new agent, as
-#: ``(target_name, source_name_in_defaults_dir)`` pairs.  Mirrors
-#: ``routes/agents.py:api_create_agent``.
-DEFAULT_KB_FILES: Tuple[Tuple[str, str], ...] = (
-    ("evonic.md", "super_agent_kb_evonic.md"),
-    ("reminder-and-schedule-creation-rules.md", "reminder-and-schedule-creation-rules.md"),
-    ("evonet.md", "evonet.md"),
-)
+#: ``(target_name, source_name_in_defaults_dir)`` pairs.  Defined in
+#: ``backend.default_kb`` so the factory, the setup wizard and
+#: ``evonic doctor --fix`` share one list; re-exported here for importers.
+DEFAULT_KB_FILES: Tuple[Tuple[str, str], ...] = _DEFAULT_KB_FILES
 
 # Tools managed exclusively by the artifacts_enabled agent setting.
 # These definitions must stay in sync with routes/agents.py (drift-tested in
@@ -217,8 +215,12 @@ DEFAULTS: Dict[str, Any] = {
     "tool_compression_enabled": 1,
     "message_wrapper_enabled": 1,
     "ask_user_enabled": 1,
+    "learned_skills_enabled": 0,
     # Models
     "fallback_model_id": None,
+    # Ordered fallback chain (JSON list of model ids); the first entry mirrors
+    # into fallback_model_id above.
+    "fallback_model_ids": None,
     "model_id": None,
     "vision_model_id": None,
     # Per-agent override of the model's reasoning effort; None inherits.
@@ -250,6 +252,7 @@ BOOLEAN_FIELDS = frozenset({
     "message_wrapper_enabled", "audio_enabled", "video_enabled",
     "bash_exec_enabled", "inter_agent_clear_context", "builtin_tools_enabled",
     "enable_cmp", "always_execute", "ask_user_enabled",
+    "learned_skills_enabled",
 })
 
 INTEGER_FIELDS = frozenset({"summarize_threshold", "summarize_tail", "attachment_max_size_mb"})

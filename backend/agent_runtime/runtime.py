@@ -39,7 +39,6 @@ from backend.agent_state import AgentState
 from backend.channels.registry import channel_manager
 from backend.channels.base import BaseChannel
 from backend.event_stream import event_stream
-from backend.plugin_manager import get_busy_message
 from backend.slash_commands import parse_command, execute_command, COMMAND_SUPPRESSED
 from backend.agent_runtime.prefetch import TurnPrefetcher
 from backend.agent_runtime import simulation_spec as sim_spec
@@ -478,6 +477,10 @@ class SessionContext:
     channel_id: Optional[str] = None
     session_db_agent_id: Optional[str] = None
     turn_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    # Metadata of the message that caused this turn. Monitor notifications
+    # carry ``monitor_id`` / ``monitor_state`` here so the learner can skip
+    # monitor-initiated turns.
+    trigger_metadata: Dict[str, Any] = field(default_factory=dict)
 
 
 class _QueueTask:
@@ -613,6 +616,18 @@ class _SessionStore:
         #           actively processing a turn for that session.
         self._busy: Dict[str, bool] = {}
         self._busy_guard = threading.Lock()
+
+        # ── Per-session context epochs ─────────────────────────────
+        # Purpose: Monotonic generation counter bumped whenever a session's
+        #          context is cleared/reset while a turn may still be running.
+        #          A live LLM loop records the epoch its ``messages`` were built
+        #          under; an injection tagged with a newer epoch tells the loop
+        #          its in-memory history predates the clear and must be rebuilt.
+        # Protects: self._context_epochs dict (session_id -> int).
+        # Acquired by: get_context_epoch(), bump_context_epoch(), cleanup.
+        # Deadlock risk: NONE — held only for single get/increment operations.
+        self._context_epochs: Dict[str, int] = {}
+        self._context_epochs_guard = threading.Lock()
 
 
 class _CleanupTracker:
@@ -908,6 +923,8 @@ class AgentRuntime:
                     cls._session_store._inject_queues.pop(sid, None)
                 with cls._session_store._busy_guard:
                     cls._session_store._busy.pop(sid, None)
+                with cls._session_store._context_epochs_guard:
+                    cls._session_store._context_epochs.pop(sid, None)
 
         # Schedule next cleanup
         cls._cleanup_tracker._timer = threading.Timer(cls._cleanup_tracker._interval, cls._cleanup_idle_sessions)
@@ -1112,6 +1129,24 @@ class AgentRuntime:
         with self._session_store._busy_guard:
             return self._session_store._busy.get(session_id, False)
 
+    def get_context_epoch(self, session_id: str) -> int:
+        """Return the current context epoch for a session (0 when unknown).
+
+        The epoch is bumped whenever the session's context is cleared/reset.
+        A live LLM loop captures this value when it builds its ``messages`` and
+        compares it against the epoch carried by injected messages, so it can
+        discard in-memory history that predates a clear.
+        """
+        with self._session_store._context_epochs_guard:
+            return self._session_store._context_epochs.get(session_id, 0)
+
+    def bump_context_epoch(self, session_id: str) -> int:
+        """Advance the context epoch for a session and return the new value."""
+        with self._session_store._context_epochs_guard:
+            epoch = self._session_store._context_epochs.get(session_id, 0) + 1
+            self._session_store._context_epochs[session_id] = epoch
+            return epoch
+
     def add_session_note(self, agent_id: str, session_id: str, content: str,
                          metadata: Dict[str, Any], external_user_id: str = '') -> None:
         """Append a ``[SYSTEM]`` note to a session (LLM context + chat UI).
@@ -1309,16 +1344,30 @@ class AgentRuntime:
         process_tracker.kill(session_id)
 
         # Also stop detached tmux/screen/nohup jobs owned by this session.
+        # Silent by design: the user asked for /stop, so no notification is
+        # sent — and monitors watching the stopped jobs are detached too,
+        # otherwise they would fire an "ended" report about a deliberate kill.
+        stopped: list = []
         try:
             from backend.agent_runtime.background_jobs import background_jobs
             from backend.tools.lib.exec_backend import registry
             backend = registry.get_backend(session_id, {})
-            background_jobs.stop_for_session(
+            stopped = background_jobs.stop_for_session(
                 session_id,
                 lambda script: backend.run_bash(script, 15, {}),
-            )
+            ) or []
         except Exception:
             _logger.exception("Failed to stop detached background jobs for %s", session_id)
+        if stopped:
+            try:
+                from backend.agent_runtime import monitors
+                from models.db import db
+                sess = db.get_session(session_id) or {}
+                agent_id = sess.get("agent_id") or ""
+                if agent_id:
+                    monitors.detach_for_jobs(agent_id, session_id, stopped)
+            except Exception:
+                _logger.exception("Failed to detach monitors of stopped jobs for %s", session_id)
 
     def is_stop_requested(self, session_id: str) -> bool:
         """True if /stop was signalled for this session and not yet consumed.
@@ -1532,6 +1581,9 @@ class AgentRuntime:
             response = execute_command(
                 cmd_name, cmd_args, session_id, agent_id,
                 external_user_id, channel_id,
+                attachments=_ctx.attachment_infos_from_metadata(metadata or {}),
+                image_url=image_url,
+                raw_message=message,
             )
             if response is COMMAND_SUPPRESSED:
                 # Command recognized but suppressed by a per-agent setting
@@ -1550,12 +1602,16 @@ class AgentRuntime:
                 _cl.append({'type': 'user', 'session_id': session_id, 'content': message,
                              'sender_id': external_user_id,
                              'metadata': command_meta, 'message_id': message_id})
+                # Explicit ``None``: the UI paints every ``role=user`` event that
+                # carries a turn id as "Queued", but a suppressed slash command is
+                # consumed inline — it is not waiting in a queue.
                 event_stream.emit('message_received', {
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
                     'message': message, 'message_id': message_id,
                     'client_message_id': command_meta.get('client_message_id'),
                     'metadata': command_meta, 'role': 'user',
+                    'turn_id': None,
                 })
                 self._prefetcher.invalidate(session_id)
                 return {
@@ -1585,12 +1641,14 @@ class AgentRuntime:
                             'content': original_message,
                             'sender_id': external_user_id,
                             'metadata': command_meta, 'message_id': audit_id})
+                # Audit-only echo: consumed inline by the running turn, never queued.
                 event_stream.emit('message_received', {
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
                     'message': original_message, 'message_id': audit_id,
                     'client_message_id': command_meta.get('client_message_id'),
                     'metadata': command_meta, 'role': 'user',
+                    'turn_id': None,
                 })
                 self._prefetcher.invalidate(session_id)
                 # Falls through to normal processing with the translated event.
@@ -1616,18 +1674,22 @@ class AgentRuntime:
                              'metadata': command_meta, 'message_id': message_id})
                 _cl.append({'type': 'system', 'session_id': session_id, 'content': response,
                              'metadata': {'slash_command': True}, 'message_id': response_id})
+                # Echo + response are consumed inline by the slash-command path —
+                # explicit ``None`` keeps the UI from painting them as "Queued".
                 event_stream.emit('message_received', {
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
                     'message': message, 'message_id': message_id,
                     'client_message_id': command_meta.get('client_message_id'),
                     'metadata': command_meta, 'role': 'user',
+                    'turn_id': None,
                 })
                 event_stream.emit('message_received', {
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
                     'message': response, 'message_id': response_id,
                     'metadata': {'slash_command': True}, 'role': 'assistant',
+                    'turn_id': None,
                 })
                 # Signal the client to clear the chat UI when the clear command was used
                 extra = {"clear_ui": True} if cmd_name == "clear" else {}
@@ -1838,21 +1900,6 @@ class AgentRuntime:
             # Do NOT return — fall through so the message is queued for processing
             # once the agent gate becomes available.
 
-        # Cross-session focus guard: if agent has focus mode active and is busy
-        # in a DIFFERENT session, reject this message with a contextual explanation.
-        # Check focus first (requires DB read) only when agent-level busy is confirmed.
-        if agent.get('enable_agent_state') and self.is_agent_busy(agent_id):
-            from backend.realtime_store import realtime_store
-            busy_sessions = {
-                turn['session_id'] for turn in realtime_store.active_turns(agent_id=agent_id)
-            }
-            if busy_sessions and session_id not in busy_sessions:
-                ms = self._restore_agent_state(agent_id)
-                if ms and ms.focus:
-                    busy_msg = self._handle_busy_rejection(
-                        agent_id, ms, session_id, external_user_id, channel_id, message)
-                    return {"response": busy_msg, "tool_trace": [], "timeline": []}
-
         # Mid-loop injection: if session is currently processing, inject message
         # into the active loop instead of blocking/queuing a new task.
         # Message is already saved to DB above, so DB order is preserved.
@@ -1878,6 +1925,10 @@ class AgentRuntime:
                     'role': 'user',
                     'content': _injected_user_content(
                         message or '[Image]', meta, agent, db_agent_id),
+                    # Current context epoch: if a clear happened after the
+                    # active loop captured its epoch, the loop uses this to
+                    # discard its stale in-memory history before processing.
+                    'epoch': self.get_context_epoch(session_id),
                 })
                 event_stream.emit('message_injected', {
                     'agent_id': agent_id,
@@ -1902,7 +1953,8 @@ class AgentRuntime:
                 agent_id, session_id, buffer_seconds,
             )
             task = _QueueTask(agent, SessionContext(session_id, external_user_id, channel_id,
-                                                    session_db_agent_id=db_agent_id if is_subagent else None),
+                                                    session_db_agent_id=db_agent_id if is_subagent else None,
+                                                    trigger_metadata=meta),
                               send_via_channel=True)
             self._mark_task_queued(task)
             timer = threading.Timer(buffer_seconds, self._enqueue_buffered, args=(task,))
@@ -1935,7 +1987,8 @@ class AgentRuntime:
                 agent_id, session_id, external_user_id,
             )
             task = _QueueTask(agent, SessionContext(session_id, external_user_id, channel_id,
-                                                    session_db_agent_id=db_agent_id if is_subagent else None),
+                                                    session_db_agent_id=db_agent_id if is_subagent else None,
+                                                    trigger_metadata=meta),
                               send_via_channel=False)
             self._put_task(task)
             return {
@@ -1947,7 +2000,8 @@ class AgentRuntime:
 
         # No buffering — queue immediately and wait for result
         task = _QueueTask(agent, SessionContext(session_id, external_user_id, channel_id,
-                                                session_db_agent_id=db_agent_id if is_subagent else None),
+                                                session_db_agent_id=db_agent_id if is_subagent else None,
+                                                trigger_metadata=meta),
                           send_via_channel=bool(channel_id))
         self._put_task(task)
         task.event.wait()
@@ -2027,6 +2081,7 @@ class AgentRuntime:
             'agent_id': agent_id,
             'session_id': ctx.session_id,
             'turn_id': ctx.turn_id,
+            'external_user_id': ctx.external_user_id,
             'ts': int(time.time() * 1000),
         })
         _turn_start = time.time()
@@ -2062,6 +2117,7 @@ class AgentRuntime:
                     'is_error': True,
                     'thinking_duration': _err_dur,
                     'turn_id': ctx.turn_id,
+                    'trigger_metadata': ctx.trigger_metadata,
                 })
             result = {
                 "response": "An unexpected error occurred. Please try again.",
@@ -2112,6 +2168,7 @@ class AgentRuntime:
                 next_ctx = SessionContext(
                     ctx.session_id, ctx.external_user_id, ctx.channel_id,
                     ctx.session_db_agent_id,
+                    trigger_metadata=ctx.trigger_metadata,
                 )
                 task = _QueueTask(agent, next_ctx, send_via_channel=bool(ctx.channel_id))
                 self._put_task(task)
@@ -2181,6 +2238,7 @@ class AgentRuntime:
             'is_error': True,
             'thinking_duration': 0,
             'message_id': message_id,
+            'trigger_metadata': ctx.trigger_metadata,
         })
         return {'response': reply, 'tool_trace': [], 'error': True}
 
@@ -2262,10 +2320,15 @@ class AgentRuntime:
         summary_record = db.get_summary(ctx.session_id, agent_id=db_agent_id)
         summary_watermark = (summary_record.get('last_message_ts')
                              if summary_record else None)
+        # Capture the context epoch under which this turn's messages are built.
+        # A clear during the turn bumps it; the running loop and the prefetcher
+        # both compare against this value to reject pre-clear context.
+        _turn_context_epoch = self.get_context_epoch(ctx.session_id)
         _prefetch = None
         if not agent.get('disable_turn_prefetch', 0) and not _cmp_switched_this_turn:
             _prefetch = self._prefetcher.try_get(
-                ctx.session_id, summary_watermark=summary_watermark)
+                ctx.session_id, summary_watermark=summary_watermark,
+                context_epoch=_turn_context_epoch)
         if _prefetch and _prefetch.agent_id == agent_id:
             system_prompt = _prefetch.system_prompt
             tools = _prefetch.tools
@@ -2278,7 +2341,8 @@ class AgentRuntime:
             _logger.debug("Turn prefetch HIT for session %s — skipping context build", ctx.session_id)
         else:
             system_prompt = _ctx.build_system_prompt(agent, injected_system_vars=agent.get('injected_system_vars'))
-            tools = _ctx.build_tools(agent, channel_id=ctx.channel_id)
+            tools = _ctx.build_tools(agent, channel_id=ctx.channel_id,
+                                     session_id=ctx.session_id)
             _used_prefetch = False
             messages = [{"role": "system", "content": system_prompt}]
 
@@ -2291,7 +2355,11 @@ class AgentRuntime:
             """Skip messages that appear in UI but must not enter LLM context."""
             meta = msg.get('metadata') or {}
             return bool(meta.get('busy_ack') or meta.get('busy_rejection')
-                        or meta.get('evonet_offline') or meta.get('bash_exec'))
+                        or meta.get('evonet_offline') or meta.get('bash_exec')
+                        # Loop-detection force-stop instructions are audit rows for
+                        # the turn that was steered; replaying them into later turns
+                        # would ask the model to "revert" work it already finished.
+                        or meta.get('force_stop'))
 
         def _is_slash_command_msg(msg: dict) -> bool:
             """Skip slash command user messages and their assistant responses.
@@ -2842,6 +2910,7 @@ class AgentRuntime:
             # late slot only covers turns it skipped — e.g. brand-new sessions
             # where agent state didn't exist yet at assembly time (first-path
             # init happens here, after the classifier created ms).
+            _late_cmp_decision = None
             if (not _cmp_early_handled
                     and agent.get('enable_cmp') and agent.get('enable_agent_state')
                     and not agent.get('is_subagent')):
@@ -2851,12 +2920,24 @@ class AgentRuntime:
                     _cmp_res = _cmp_pkg.on_turn_boundary(
                         agent, ms, _cmp_chatlog, _boundary_text,
                         session_id=ctx.session_id, agent_id=agent['id'])
+                    _late_cmp_decision = (_cmp_res or {}).get('decision')
                     if _cmp_res and _cmp_res.get('decision') not in ('continue', 'init'):
                         _logger.info("CMP boundary: %s -> %s (layer %s) for session %s",
                                      _cmp_res.get('decision'), _cmp_res.get('target'),
                                      _cmp_res.get('layer'), ctx.session_id)
                 except Exception:
                     _logger.exception("CMP boundary check failed — keeping current state")
+
+            # Drop an open task list the new message has moved on from (a CMP
+            # branch/return already gave the turn its own list).
+            if not is_new_session and not agent.get('is_subagent'):
+                from backend.agent_runtime.task_relevance import maybe_clear_stale_tasks
+                _cmp_moved = _cmp_switched_this_turn or (
+                    not _cmp_early_handled and _late_cmp_decision not in (None, 'continue', 'init'))
+                if maybe_clear_stale_tasks(ms, _boundary_text, cmp_switched=_cmp_moved,
+                                           is_approval=self._is_approval(_boundary_text or '')):
+                    from backend.agent_runtime.llm_loop import _persist_agent_state_split
+                    _persist_agent_state_split(ms, agent_id, ctx.session_id, db_agent_id)
 
             # Sub-agents receive delegated tasks from their parent and
             # should never require plan/approval cycles. Force execute mode.
@@ -2973,6 +3054,7 @@ class AgentRuntime:
                     llm_log_path=_llm_log_path(db_agent_id),
                     inject_queue=self._get_inject_queue(ctx.session_id),
                     session_db_agent_id=db_agent_id,
+                    context_epoch=_turn_context_epoch,
                 )
         finally:
             if _sa_heartbeat:
@@ -3003,7 +3085,8 @@ class AgentRuntime:
         # Skip when disable_turn_prefetch is set on the agent.
         if not agent.get('disable_turn_prefetch', 0):
             self._prefetcher.submit(agent, ctx, messages, tools,
-                                    system_prompt, agent_context)
+                                    system_prompt, agent_context,
+                                    context_epoch=_turn_context_epoch)
 
         result = {"response": response_text, "tool_trace": tool_trace, "timeline": timeline}
         if is_error:
@@ -3031,6 +3114,7 @@ class AgentRuntime:
             'thinking_duration': round(time.time() - _inner_turn_start, 1),
             'turn_id': ctx.turn_id,
             'message_id': response_message_id,
+            'trigger_metadata': ctx.trigger_metadata,
         })
 
         return result
@@ -3056,6 +3140,7 @@ class AgentRuntime:
             session_skill_tools=self._session_skill_tools,
             llm_log_path=_llm_log_path(agent['id']),
             inject_queue=self._get_inject_queue(session_id),
+            context_epoch=self.get_context_epoch(session_id),
         )
 
     def process_in_session(self, processing_agent_id: str, session_id: str,
@@ -3140,11 +3225,11 @@ class AgentRuntime:
 
         When session_id is provided:
           - Per-session fields (mode/tasks/plan_file/states/auto_trivial) come from session_state.
-          - Global fields (focus/focus_reason) come from agent_state (__agent__).
+          - Global fields come from agent_state (__agent__).
           - They are merged into a single AgentState object.
 
-        When session_id is None (busy rejection path):
-          - Only global fields (focus/focus_reason) are loaded from agent_state.
+        When session_id is None:
+          - Only global fields are loaded from agent_state.
         """
         import json as _json
 
@@ -3155,11 +3240,8 @@ class AgentRuntime:
             session_content = db.get_session_state(session_id, agent_id=agent_id)
             session_data = _json.loads(session_content) if session_content else {}
             # Merge: session fields override global defaults.
-            # focus/focus_reason in agent_data act as fallback; session_data
-            # does not contain focus fields so global values are preserved.
             merged = {**agent_data, **session_data}
         else:
-            # Only need focus/focus_reason for busy rejection
             merged = agent_data
 
         if merged:
@@ -3177,113 +3259,6 @@ class AgentRuntime:
         """Return True if the text looks like a user approval of a plan."""
         return bool(cls._APPROVAL_RE.search(text.strip()))
 
-    # ── Cross-session focus helpers ──────────────────────────────────────────
-
-    _NOTIFY_YES = None  # Lazy-compiled regex
-
-    @classmethod
-    def _is_notify_opt_in(cls, text: str) -> bool:
-        if cls._NOTIFY_YES is None:
-            cls._NOTIFY_YES = re.compile(
-                r'^(ya|yes|ok|oke|perlu|need|boleh|mau|sure|yep|silakan|iya)', re.IGNORECASE)
-        return bool(cls._NOTIFY_YES.match((text or '').strip()))
-
-    def _handle_busy_rejection(self, agent_id: str, agent_state: Any,
-                                session_id: str, external_user_id: str,
-                                channel_id: Optional[str], message: str) -> str:
-        """Generate and send a busy rejection response, handle notify opt-in."""
-        # Check if user is responding 'yes' to a previous rejection offer
-        if self._check_notify_opt_in(agent_id, session_id, external_user_id,
-                                      channel_id, message):
-            reply = "Okay, I'll let you know once I'm done!"
-        else:
-            reply = get_busy_message(agent_id, agent_state)
-            if not reply:
-                reason = agent_state.focus_reason or "something else"
-                reply = (f"Sorry, I'm busy with {reason}. "
-                         f"Want me to let you know when I'm done?")
-
-        message_id = _db_retry(
-            db.add_chat_message, session_id, 'assistant', reply,
-            agent_id=agent_id, metadata={"busy_rejection": True},
-            label="save busy rejection",
-        )
-        message_id = message_id if type(message_id) in (int, str) else None
-        chatlog_manager.get(agent_id, session_id).append({'type': 'final', 'session_id': session_id,
-                                                          'content': reply,
-                                                          'metadata': {'busy_rejection': True},
-                                                          'message_id': message_id})
-        event_stream.emit('message_received', {
-            'agent_id': agent_id, 'session_id': session_id,
-            'external_user_id': external_user_id, 'channel_id': channel_id,
-            'message': reply, 'message_id': message_id,
-            'metadata': {'busy_rejection': True}, 'role': 'assistant',
-        })
-        # Record the deferral so the pending user message is auto-resumed once the
-        # agent is free and unfocused (drained in _send_free_notification). Queued
-        # on the opt-in branch too — the real answer supersedes the notification.
-        self._queue_deferred_resume(agent_id, session_id, external_user_id, channel_id)
-        # Send via channel if applicable
-        if channel_id:
-            try:
-                instance = channel_manager._active.get(channel_id)
-                if instance and instance.is_running:
-                    instance.send_message(external_user_id, reply)
-                    if isinstance(instance, BaseChannel) and instance.has_send_error(external_user_id):
-                        err = instance.get_send_error(external_user_id)
-                        _logger.warning(
-                            "Channel send error for busy rejection (session %s): %s",
-                            session_id, err,
-                        )
-            except Exception:
-                pass
-        return reply
-
-    def _check_notify_opt_in(self, agent_id: str, session_id: str,
-                              external_user_id: str, channel_id: Optional[str], message: str) -> bool:
-        """Return True and create free-notification scheduler if user opted in."""
-        if not self._is_notify_opt_in(message):
-            return False
-        # Only trigger if last assistant message was a busy rejection
-        last_msg = db.get_last_assistant_message(session_id, agent_id=agent_id)
-        meta = last_msg.get('metadata') or {} if last_msg else {}
-        if not last_msg or not (meta.get('busy_rejection') or meta.get('busy_ack')):
-            return False
-        self._queue_free_notification(agent_id, session_id, external_user_id, channel_id)
-        return True
-
-    # Pending free-notifications: agent_id → {session_id, external_user_id, channel_id}
-    # Consumed by _on_agent_busy_changed when agent becomes free.
-    _free_notify_pending: dict = {}
-    _free_notify_lock = threading.Lock()
-
-    @classmethod
-    def _queue_free_notification(cls, agent_id: str, session_id: str,
-                                  external_user_id: str, channel_id: Optional[str]) -> None:
-        """Queue a one-shot notification for when the agent becomes free."""
-        with cls._free_notify_lock:
-            cls._free_notify_pending[agent_id] = {
-                'session_id': session_id,
-                'external_user_id': external_user_id,
-                'channel_id': channel_id,
-            }
-
-    # Sessions rejected while the agent was focus-busy, awaiting auto-resume:
-    # agent_id -> {session_id: {'external_user_id': str, 'channel_id': str|None}}
-    # Drained by _send_free_notification once the agent is free and unfocused.
-    _deferred_resume_pending: dict = {}
-    _deferred_resume_lock = threading.Lock()
-
-    @classmethod
-    def _queue_deferred_resume(cls, agent_id: str, session_id: str,
-                                external_user_id: str, channel_id: Optional[str]) -> None:
-        """Record a busy-rejected session so it is re-run when the agent frees up."""
-        with cls._deferred_resume_lock:
-            cls._deferred_resume_pending.setdefault(agent_id, {})[session_id] = {
-                'external_user_id': external_user_id,
-                'channel_id': channel_id,
-            }
-
     def clear_session(self, agent_id: str, external_user_id: str, channel_id: Optional[str] = None) -> None:
         """Clear chat history for a user's session."""
         session_id = db.get_or_create_session(agent_id, external_user_id, channel_id)
@@ -3293,8 +3268,30 @@ class AgentRuntime:
             'session_id': session_id,
             'turn_id': None,
         })
+        # Invalidate any live-loop/prefetch state for this session. A running
+        # LLM loop keeps its own in-memory ``messages``; bumping the epoch lets
+        # it detect the clear and rebuild instead of continuing with the old
+        # conversation. The prefetcher may also still hold a pre-clear prompt
+        # whose watermark matches the now-deleted summary, so evict it too.
+        self._prefetcher.invalidate(session_id)
         self._session_skill_mds.pop(session_id, None)
         self._session_skill_tools.pop(session_id, None)
+        self.bump_context_epoch(session_id)
+
+    def reset_session_context(self, session_id: str) -> None:
+        """Reset runtime-held context for a session whose DB history was cleared.
+
+        Plugins (e.g. kanban's ``CLEAR_CONTEXT_ON_NEW_TASK``) clear the persisted
+        stores directly via ``db.clear_session``. They must then call this so
+        the runtime drops its live context too: invalidate the turn prefetcher,
+        drop cached session skills, and bump the context epoch so any LLM loop
+        still running for the session discards its in-memory message history on
+        the next injection.
+        """
+        self._prefetcher.invalidate(session_id)
+        self._session_skill_mds.pop(session_id, None)
+        self._session_skill_tools.pop(session_id, None)
+        self.bump_context_epoch(session_id)
 
     def remove_session_skill(self, session_id: str, skill_id: str) -> bool:
         """Remove a skill from a session (both tools and MD context). Thread-safe."""
@@ -3546,6 +3543,9 @@ class AgentRuntime:
             response = execute_command(
                 cmd_name, cmd_args, session_id, agent_id,
                 external_user_id, channel_id,
+                attachments=_ctx.attachment_infos_from_metadata(metadata or {}),
+                image_url=image_url,
+                raw_message=text,
             )
             if response is COMMAND_SUPPRESSED:
                 # Command recognized but suppressed by a per-agent setting
@@ -3563,12 +3563,14 @@ class AgentRuntime:
                 chatlog_manager.get(agent_id, session_id).append(
                     {'type': 'user', 'session_id': session_id, 'content': text,
                      'metadata': command_meta, 'message_id': message_id})
+                # Suppressed command: echo + done are inline, never queued.
                 event_stream.emit('message_received', {
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
                     'message': text, 'message_id': message_id,
                     'client_message_id': command_meta.get('client_message_id'),
                     'metadata': command_meta, 'role': 'user',
+                    'turn_id': None,
                 })
                 agent = db.get_agent(agent_id)
                 event_stream.emit('turn_complete', {
@@ -3583,6 +3585,7 @@ class AgentRuntime:
                     'thinking_duration': 0.0,
                     'slash_command': True,
                     'message_id': message_id,
+                    'turn_id': None,
                 })
                 self._prefetcher.invalidate(session_id)
                 return True
@@ -3599,12 +3602,14 @@ class AgentRuntime:
                 chatlog_manager.get(agent_id, session_id).append(
                     {"type": "user", "session_id": session_id, "content": text,
                      "metadata": command_meta, "message_id": audit_id})
+                # Audit-only echo: consumed inline by the running turn, never queued.
                 event_stream.emit("message_received", {
                     "agent_id": agent_id, "session_id": session_id,
                     "external_user_id": external_user_id, "channel_id": channel_id,
                     "message": text, "message_id": audit_id,
                     "client_message_id": command_meta.get("client_message_id"),
                     "metadata": command_meta, "role": "user",
+                    "turn_id": None,
                 })
                 self._prefetcher.invalidate(session_id)
                 text = str(response)
@@ -3627,12 +3632,15 @@ class AgentRuntime:
                             'metadata': command_meta, 'message_id': message_id})
                 _cl.append({'type': 'system', 'session_id': session_id, 'content': response,
                             'metadata': {'slash_command': True}, 'message_id': response_id})
+                # Echo + done are consumed inline by the slash-command path —
+                # explicit ``None`` keeps the UI from painting them as "Queued".
                 event_stream.emit('message_received', {
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
                     'message': text, 'message_id': message_id,
                     'client_message_id': command_meta.get('client_message_id'),
                     'metadata': command_meta, 'role': 'user',
+                    'turn_id': None,
                 })
                 agent = db.get_agent(agent_id)
                 # Check for any attachments created by the handler (e.g. /dump)
@@ -3667,6 +3675,7 @@ class AgentRuntime:
                     'slash_command': True,
                     'attachment_info': attachment_info,
                     'message_id': response_id,
+                    'turn_id': None,
                 })
                 self._prefetcher.invalidate(session_id)
                 return response  # return response text so caller can include it in API response
@@ -3715,6 +3724,7 @@ class AgentRuntime:
             self._get_inject_queue(session_id).put({
                 'role': 'user',
                 'content': _injected_user_content(text, meta, agent, agent_id),
+                'epoch': self.get_context_epoch(session_id),
             })
             event_stream.emit('message_injected', {
                 'agent_id': agent_id,
@@ -3740,9 +3750,7 @@ class AgentRuntime:
         """Re-enqueue a session for agent processing without saving a new message.
 
         Used at startup to follow up on unreplied user messages that were left
-        pending after a server restart, and by the deferred-resume drain to
-        answer messages rejected while the agent was focus-busy (pass
-        send_via_channel=True there so channel users receive the answer).
+        pending after a server restart.
         """
         if not agent.get('enabled', True):
             return

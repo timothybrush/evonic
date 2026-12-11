@@ -61,13 +61,13 @@ def test_schema_is_created_idempotently_and_profile_round_trips():
     assert created["revision"] == 1
 
     with sqlite3.connect(db.db_path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM decision_profiles").fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM decision_profiles").fetchone()[0] == 9
 
 
 def test_builtin_agent_profiles_are_seeded_disabled_and_idempotent():
     db._init_tables()
     profiles = {profile["profile_key"]: profile for profile in db.list_decision_profiles()}
-    for key in ("agent.task_complexity", "agent.path_boundary"):
+    for key in ("agent.task_complexity", "cmp.path_route"):
         profile = profiles[key]
         assert profile["enabled"] is False
         assert profile["mode"] == "off"
@@ -77,7 +77,7 @@ def test_builtin_agent_profiles_are_seeded_disabled_and_idempotent():
     # A later startup preserves the same seed rows rather than replacing them.
     db._init_tables()
     assert len([profile for profile in db.list_decision_profiles()
-                if profile["profile_key"] in {"agent.task_complexity", "agent.path_boundary"}]) == 2
+                if profile["profile_key"] in {"agent.task_complexity", "cmp.path_route"}]) == 2
 
 
 def test_api_crud_disable_conflict_and_secret_free_model_reference(client):
@@ -101,7 +101,8 @@ def test_api_crud_disable_conflict_and_secret_free_model_reference(client):
     stale = client.put("/api/admin/decision-profiles/application.example", json=update)
     assert stale.status_code == 409
     assert stale.get_json()["error"]["code"] == "conflict"
-    assert client.get("/api/admin/decision-profiles?enabled_only=1").get_json()["profiles"] == []
+    enabled = client.get("/api/admin/decision-profiles?enabled_only=1").get_json()["profiles"]
+    assert [profile["profile_key"] for profile in enabled] == ["agent.goal_abandonment", "agent.skill_worthiness", "safety.ssh_guard"]
 
 
 def test_api_rejects_invalid_values_and_unknown_model_with_actionable_errors(client):
@@ -132,17 +133,16 @@ def test_api_rejects_invalid_values_and_unknown_model_with_actionable_errors(cli
 
 
 def test_builtin_profile_cannot_be_deleted_but_can_be_deactivated(client):
-    _model()
-    create = client.post("/api/admin/decision-profiles", json=_payload("safety.command"))
-    profile = create.get_json()["profile"]
+    db._init_tables()
+    profile = client.get("/api/admin/decision-profiles/safety.command").get_json()["profile"]
 
     deleted = client.delete("/api/admin/decision-profiles/safety.command")
     assert deleted.status_code == 409
     assert deleted.get_json()["error"]["code"] == "builtin_profile"
 
-    disabled = client.put("/api/admin/decision-profiles/safety.command", json=_payload(
-        "safety.command", enabled=False, mode="off", revision=profile["revision"],
-    ))
+    disabled = client.put("/api/admin/decision-profiles/safety.command", json={
+        **profile, "enabled": False, "mode": "off", "revision": profile["revision"],
+    })
     assert disabled.status_code == 200
     assert disabled.get_json()["profile"]["enabled"] is False
 
@@ -292,6 +292,22 @@ def test_a_model_deep_in_a_fallback_chain_is_still_referenced():
         assert db._model_is_referenced(conn.cursor(), "test/fb-2")
 
 
+def test_skill_worthiness_is_seeded_active_on_the_default_models():
+    db._init_tables()
+    profile = db.get_decision_profile("agent.skill_worthiness")
+    assert profile["enabled"] is True
+    assert profile["mode"] == "enforce"
+    assert profile["primary_model_id"] == ""
+
+
+def test_goal_abandonment_is_seeded_active_on_the_default_models():
+    db._init_tables()
+    profile = db.get_decision_profile("agent.goal_abandonment")
+    assert profile["enabled"] is True
+    assert profile["mode"] == "enforce"
+    assert profile["primary_model_id"] == ""
+
+
 def test_default_models_chain_round_trips_and_is_validated(client):
     for index in range(6):
         _model(f"test/default-{index}")
@@ -322,3 +338,120 @@ def test_active_profile_without_a_model_needs_the_default_chain(client):
     assert created.status_code == 201
     assert created.get_json()["profile"]["primary_model_id"] == ""
     assert created.get_json()["profile"]["fallback_model_ids"] == []
+
+
+def test_every_builtin_profile_is_listed(client):
+    from backend.tools.lib.decision_models import BUILTIN_PROFILE_KEYS
+    db._init_tables()
+    keys = {p["profile_key"] for p in client.get("/api/admin/decision-profiles").get_json()["profiles"]}
+    assert BUILTIN_PROFILE_KEYS <= keys
+
+
+def test_builtin_definition_is_read_only_but_operational_settings_are_editable(client):
+    db._init_tables()
+    profile = client.get("/api/admin/decision-profiles/agent.goal_completion").get_json()["profile"]
+    revision = profile.pop("revision")
+
+    # Operational change: accepted (this is what the settings pages and toggles send).
+    ok = client.put("/api/admin/decision-profiles/agent.goal_completion",
+                    json={**profile, "timeout_ms": 5000, "revision": revision})
+    assert ok.status_code == 200 and ok.get_json()["profile"]["timeout_ms"] == 5000
+
+    revision = ok.get_json()["profile"]["revision"]
+    for field, value in (("display_name", "Renamed"), ("description", "Other"), ("policy_version", "2"),
+                         ("schema", {"version": "decision-schema/v1", "fields": [{"key": "x", "kind": "boolean"}]})):
+        bad = client.put("/api/admin/decision-profiles/agent.goal_completion",
+                         json={**profile, field: value, "timeout_ms": 5000, "revision": revision})
+        assert bad.status_code == 400, field
+        assert bad.get_json()["error"]["code"] == "builtin_profile" and bad.get_json()["error"]["path"] == field
+
+    restore = {**profile, "timeout_ms": 3000, "revision": revision}
+    assert client.put("/api/admin/decision-profiles/agent.goal_completion", json=restore).status_code == 200
+
+
+def test_builtin_profile_cannot_be_deleted(client):
+    db._init_tables()
+    assert client.delete("/api/admin/decision-profiles/agent.goal_completion").status_code == 409
+    assert db.get_decision_profile("agent.goal_completion")
+
+
+def test_inactive_safety_command_profile_leaves_dmss_on_legacy_settings():
+    from backend.tools.lib.safety_pipeline import SafetyPipeline
+    db._init_tables()
+    assert db.get_decision_profile("safety.command")["mode"] == "off"
+    assert SafetyPipeline()._safety_command_profile() is None
+
+
+def test_new_builtin_profiles_ship_playground_samples():
+    from backend.agent_decisions import BUILTIN_DECISION_SPECS
+    from backend.dmss_decision_profile import SAFETY_COMMAND_SPEC
+    db._init_tables()
+    keys = ("cmp.path_route", "safety.ssh_guard", "agent.task_relevance", "agent.goal_completion", "safety.command")
+    for key in keys:
+        sample = db.get_decision_profile(key)["sample_input"]
+        assert sample, key
+        if key in BUILTIN_DECISION_SPECS:
+            assert set(sample) == set(BUILTIN_DECISION_SPECS[key].input_fields), key
+    assert db.get_decision_profile("safety.command")["sample_input"] == SAFETY_COMMAND_SPEC["playground_preset"]
+
+    # An administrator's own sample is never overwritten, and a restart changes nothing.
+    profile = db.get_decision_profile("agent.task_relevance")
+    custom = {"user_text": "mine", "task_status": [], "path": "", "goal": ""}
+    db.update_decision_profile("agent.task_relevance", {**profile, "sample_input": custom}, profile["revision"])
+    db._init_tables()
+    assert db.get_decision_profile("agent.task_relevance")["sample_input"] == custom
+
+
+def test_ssh_guard_definition_follows_the_spec_and_an_old_row_is_brought_in_line():
+    import sqlite3
+    from backend.agent_decisions import BUILTIN_DECISION_SPECS
+    db._init_tables()
+    expected = BUILTIN_DECISION_SPECS["safety.ssh_guard"].schema
+    field = db.get_decision_profile("safety.ssh_guard")["schema"]["fields"][0]
+    assert field["description"] == expected["fields"][0]["description"]
+    assert "Merely naming a path does NOT count" in field["description"]
+
+    with sqlite3.connect(db.db_path) as conn:  # a row seeded with the older wording
+        conn.execute("UPDATE decision_profiles SET schema_json = replace(schema_json, 'READ THE CONTENTS of', 'read') "
+                     "WHERE profile_key = 'safety.ssh_guard'")
+    stale = db.get_decision_profile("safety.ssh_guard")
+    assert stale["schema"]["fields"][0]["description"] != expected["fields"][0]["description"]
+    db._init_tables()
+    fixed = db.get_decision_profile("safety.ssh_guard")
+    assert fixed["schema"]["fields"][0]["description"] == expected["fields"][0]["description"]
+    assert fixed["revision"] == stale["revision"] + 1
+    db._init_tables()
+    assert db.get_decision_profile("safety.ssh_guard")["revision"] == fixed["revision"]
+
+
+def test_renamed_ssh_profiles_carry_their_configuration_to_safety_ssh_guard():
+    import sqlite3
+    db._init_tables()
+
+    def old_row(conn, key, model, timeout):
+        conn.execute("DELETE FROM decision_profiles WHERE profile_key = ?", (key,))
+        conn.execute(
+            """INSERT INTO decision_profiles (profile_key, display_name, description, enabled, mode,
+                schema_version, policy_version, schema_json, primary_model_id, timeout_ms, retry_limit,
+                minimum_confidence) VALUES (?, 'x', 'x', 1, 'enforce', 'decision-schema/v1', '1', '{}', ?, ?, 0, 0.0)""",
+            (key, model, timeout))
+
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute("DELETE FROM decision_profiles WHERE profile_key = 'safety.ssh_guard'")
+        old_row(conn, "safety.ssh_read", "oldest-model", 1000)
+        old_row(conn, "ssh.guard", "newer-model", 2000)  # the intermediate name: the newest wins
+
+    db._init_tables()
+    db._init_tables()  # idempotent
+
+    with sqlite3.connect(db.db_path) as conn:
+        keys = {row[0] for row in conn.execute("SELECT profile_key FROM decision_profiles WHERE profile_key LIKE '%ssh%'")}
+    assert keys == {"safety.ssh_guard"}
+    profile = db.get_decision_profile("safety.ssh_guard")
+    assert (profile["primary_model_id"], profile["timeout_ms"], profile["enabled"]) == ("newer-model", 2000, True)
+    assert [f["key"] for f in profile["schema"]["fields"]] == ["reads_ssh", "overwrite_ssh"]
+    assert profile["minimum_confidence"] == 0.0
+
+    with sqlite3.connect(db.db_path) as conn:  # leave the shared test database unconfigured
+        conn.execute("UPDATE decision_profiles SET primary_model_id = '', timeout_ms = 3000 "
+                     "WHERE profile_key = 'safety.ssh_guard'")

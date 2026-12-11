@@ -92,7 +92,7 @@
         </div>
         {{ model_chain('decision-model-chain', 'Default decision models',
                        'Used by every decision profile that has no model of its own. The main model is tried first; if it fails, the fallbacks are tried from top to bottom. Only decision models can be picked.',
-                       fallbacks=4, main_label='Main',
+                       fallbacks=4, main_label='Main', kind='decision',
                        search='decision profile default models fallback chain structured classifier') }}
         <div class="setting-row" data-search="task classifier trivial complex planning skip classify">
             <div class="setting-row-text">
@@ -130,12 +130,27 @@
             <div class="setting-row-text">
                 <div class="setting-row-title">Path Detection Decision Model (CMP)</div>
                 <div class="setting-row-desc">
-                    Use a structured Decision Model to confirm whether a request belongs to the current task path.
-                    Choose a compatible model to enable it; clear the selection to use the legacy CMP classifier.
+                    Use a structured Decision Model to route each request to the current task path, an earlier one, or a new branch.
+                    Choose a compatible model to enable it; the legacy CMP classifier below is the fallback when it is unavailable, and clearing the selection uses the classifier only.
                 </div>
             </div>
             <div class="setting-row-control">
                 <select id="cmp-decision-model-select" class="setting-select">
+                    <option value="">Loading compatible models…</option>
+                </select>
+                <span class="save-status" aria-live="polite"></span>
+            </div>
+        </div>
+        <div class="setting-row stacked" data-search="task plan relevance decision model clear stale tasks todo list topic change profile">
+            <div class="setting-row-text">
+                <div class="setting-row-title">Task Plan Relevance Decision Model</div>
+                <div class="setting-row-desc">
+                    Use a structured Decision Model to clear an agent's open task list when your new message has clearly moved on to unrelated work.
+                    Choose a compatible model to enable it; with no model, tasks are never cleared automatically.
+                </div>
+            </div>
+            <div class="setting-row-control">
+                <select id="task-relevance-decision-model-select" class="setting-select">
                     <option value="">Loading compatible models…</option>
                 </select>
                 <span class="save-status" aria-live="polite"></span>
@@ -250,6 +265,28 @@
                 <label class="relative inline-flex items-center cursor-pointer">
                     <input type="checkbox" id="root-fs-scan-guard-toggle" class="sr-only peer"
                            data-setting-key="root_fs_scan_guard_enabled" data-setting-type="bool">
+                    <span class="dyn-toggle"></span>
+                </label>
+                <span class="save-status" aria-live="polite"></span>
+            </div>
+        </div>
+        <div class="setting-row" data-search="polling wait guard sleep loop block turn monitor stall">
+            <div class="setting-row-text">
+                <div class="setting-row-title">Polling Wait Guard</div>
+                <div class="setting-row-desc">
+                    Auto-reject bash scripts that block the turn to wait
+                    (<code>sleep</code> over 10s, <code>sleep</code> inside
+                    for/while/until loops, cumulative sleeps) &mdash; the agent is told to
+                    use the <code>monitor</code> tool instead. Applies to every agent, including super agents and
+                    agents with the Safety Checker off. When disabled, waiting scripts run
+                    directly. The <code>POLL_GUARD_DISABLED=1</code> env var overrides this
+                    setting and force-disables the guard.
+                </div>
+            </div>
+            <div class="setting-row-control">
+                <label class="relative inline-flex items-center cursor-pointer">
+                    <input type="checkbox" id="polling-guard-toggle" class="sr-only peer"
+                           data-setting-key="polling_guard_enabled" data-setting-type="bool">
                     <span class="dyn-toggle"></span>
                 </label>
                 <span class="save-status" aria-live="polite"></span>
