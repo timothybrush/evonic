@@ -18,6 +18,9 @@ from backend import agent_factory
 from backend.agent_portability import AgentPortabilityError, export_agent, import_agent, preflight_import
 from backend.reasoning_effort import InvalidReasoningEffort, normalize_reasoning_effort
 from backend.audit_logger import audit
+from backend.channels.whatsapp_group_reply import (
+    AGENT_GROUP_RULE, LEGACY_CHANNEL_RULE, add_group_reply_warnings, group_reply_warning, requires_group_mention,
+)
 from backend.tools import tool_registry
 from backend.tools.agent_messaging import get_agent_messaging_tool_defs
 from backend.tools.super_agent_tools import _sync_skill_tools
@@ -68,9 +71,16 @@ def _normalize_active_goal(goal: Any) -> Optional[Dict[str, Any]]:
 
 def _sanitize_agent(agent: Dict[str, Any]) -> Dict[str, Any]:
     """Strip sensitive fields (workspace) from an agent dict before API response."""
+    if AGENT_GROUP_RULE in agent:
+        agent[AGENT_GROUP_RULE] = requires_group_mention(agent)
     for key in _SENSITIVE_AGENT_KEYS:
         agent.pop(key, None)
     return agent
+
+
+def _agent_group_warning(agent):
+    if not agent.get('dm_only') and not requires_group_mention(agent):
+        return group_reply_warning(db)
 
 
 def _sanitize_agents(agents: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -121,6 +131,8 @@ ARTIFACT_TOOLS = frozenset({
     'save_artifact',
     'list_artifacts',
     'read_attachment',
+    'list_attachments',
+    'update_attachment_metadata',
     'cleanup_attachments',
     'portal_copy',
     'copy_status',
@@ -252,6 +264,7 @@ def agent_detail(agent_id):
             workspace_invalid = True
     g.agent_id = agent_id
     return render_template('agent_detail.html', agent=agent,
+                           group_reply_warning=_agent_group_warning(agent),
                            DEFAULT_SUMMARIZE_PROMPT=DEFAULT_SUMMARIZE_PROMPT,
                            workspace_invalid=workspace_invalid,
                            workspace_path=ws if ws else '(not set)',
@@ -385,6 +398,8 @@ def api_create_agent():
     if not isinstance(data, dict):
         return jsonify({'error': 'Request body must be a JSON object.'}), 400
 
+    if AGENT_GROUP_RULE in data and not isinstance(data[AGENT_GROUP_RULE], bool):
+        return jsonify({'error': f'{AGENT_GROUP_RULE} must be a boolean'}), 400
     raw_id = data.get('id', '')
     agent_id = raw_id.strip().lower() if isinstance(raw_id, str) else ''
     if not agent_id or not SLUG_RE.match(agent_id):
@@ -448,6 +463,8 @@ def api_update_agent(agent_id):
     if not existing:
         return jsonify({'error': 'Agent not found'}), 404
     data = request.get_json()
+    if AGENT_GROUP_RULE in data and not isinstance(data[AGENT_GROUP_RULE], bool):
+        return jsonify({'error': f'{AGENT_GROUP_RULE} must be a boolean'}), 400
     # Super agent cannot be disabled
     if existing.get('is_super') and data.get('enabled') is False:
         return jsonify({'error': 'Super agent cannot be disabled.'}), 403
@@ -517,7 +534,10 @@ def api_update_agent(agent_id):
             logger.warning("Failed to add workplace switch note for agent %s", agent_id, exc_info=True)
     agent['system_prompt'] = _read_system_prompt(agent_id, fallback=agent.get('system_prompt', ''))
     audit.log_agent_crud(user_id='admin', agent_id=agent_id, action='update', ip=_audit_ip())
-    return jsonify({'success': True, 'agent': _sanitize_agent(agent)})
+    response = {'success': True, 'agent': _sanitize_agent(agent)}
+    if AGENT_GROUP_RULE in data:
+        response['group_reply_warning'] = _agent_group_warning(agent)
+    return jsonify(response)
 
 
 @agents_bp.route('/api/agents/<agent_id>', methods=['DELETE'])
@@ -1422,6 +1442,7 @@ def api_list_channels(agent_id):
     from backend.channels.registry import channel_manager
     channels = db.get_channels(agent_id)
     primary_cid = db.get_primary_channel_id(agent_id)
+    add_group_reply_warnings(channels, db, channel_manager)
     for ch in channels:
         ch['running'] = channel_manager.is_running(ch['id'])
         ch['is_primary'] = ch['id'] == primary_cid
@@ -1489,6 +1510,13 @@ def api_channel_debug_listen(agent_id, channel_id):
     )
 
 
+def _whatsapp_config_error(config):
+    if not isinstance(config, dict):
+        return jsonify({'error': 'config must be an object'}), 400
+    if LEGACY_CHANNEL_RULE in config or AGENT_GROUP_RULE in config:
+        return jsonify({'error': 'Configure WhatsApp group mentions on the agent.'}), 400
+
+
 @agents_bp.route('/api/agents/<agent_id>/channels', methods=['POST'])
 def api_create_channel(agent_id):
     if not db.get_agent(agent_id):
@@ -1497,6 +1525,11 @@ def api_create_channel(agent_id):
     data['agent_id'] = agent_id
     if not data.get('type'):
         return jsonify({'error': 'Channel type is required'}), 400
+    if data['type'] == 'whatsapp':
+        config = data.setdefault('config', {})
+        error = _whatsapp_config_error(config)
+        if error:
+            return error
     try:
         chan_id = db.create_channel(data)
     except ValueError as e:
@@ -1515,6 +1548,17 @@ def api_create_channel(agent_id):
 @agents_bp.route('/api/agents/<agent_id>/channels/<channel_id>', methods=['PUT'])
 def api_update_channel(agent_id, channel_id):
     data = request.get_json()
+    if 'config' in data:
+        channel = db.get_channel(channel_id)
+        if not channel or channel['agent_id'] != agent_id:
+            return jsonify({'error': 'Channel not found'}), 404
+        if channel['type'] == 'whatsapp':
+            config = data['config']
+            error = _whatsapp_config_error(config)
+            if error:
+                return error
+            # Preserve routes and approvals on partial updates.
+            data['config'] = {**(channel.get('config') or {}), **config}
     try:
         db.update_channel(channel_id, data)
     except ValueError as e:
@@ -1758,7 +1802,21 @@ def api_whatsapp_callback(channel_id):
     expected = f'Bearer {instance._callback_secret}'
     if not hmac.compare_digest(auth_header, expected):
         return jsonify({'error': 'Unauthorized'}), 401
-    payload = request.get_json(silent=True) or {}
+    # Large documents arrive as base64 inside the JSON envelope, so the callback
+    # needs a higher ceiling than the app-wide cap. Validated limits still apply
+    # in media_preflight and handle_callback. cache=False keeps oversized bodies
+    # out of the request cache.
+    request.max_content_length = 135 * 1024 * 1024
+    payload = request.get_json(silent=True, cache=False) or {}
+    if payload.get('event') == 'media_preflight':
+        return jsonify(instance.media_preflight(payload))
+    if payload.get('event') == 'media_release':
+        from backend.channels.attachment_protection import downloads
+        token = payload.get('slot')
+        if not isinstance(token, str):
+            return jsonify({'error': 'Invalid slot'}), 400
+        downloads.release(channel_id, token)
+        return jsonify({'ok': True})
 
     def _run_callback():
         # handle_callback runs in a daemon thread — without this wrapper any
@@ -2225,7 +2283,9 @@ def api_chat_agent_state(agent_id):
     if session_id:
         session_content = db.get_session_state(session_id, agent_id=agent_id)
         session_data = _json.loads(session_content) if session_content else {}
-        merged = {**agent_data, **session_data}
+        # Global fallback model is resolved separately below. A legacy
+        # agent-wide plan, goal or task list never belongs to a new session.
+        merged = session_data
 
         # Resolve loaded skills for this session
         try:
@@ -2357,7 +2417,8 @@ def api_chat_agent_state(agent_id):
             'loaded_skills': loaded_skills,
         }
     else:
-        payload = {'mode': None, 'active_model': None, 'loaded_skills': loaded_skills}
+        payload = {'mode': None, 'active_model': _resolve_active_model() if session_id else None,
+                   'loaded_skills': loaded_skills}
 
     # Background processes tracked for this session (Session State panel).
     if session_id:
@@ -2915,7 +2976,25 @@ def api_chat_approve(agent_id):
     if pending.agent_id != agent_id:
         return jsonify({'error': 'Approval does not belong to this agent'}), 403
 
-    success = approval_registry.resolve(approval_id, decision, resolved_by='user:web')
+    save = None
+    if data.get('trust_destination') is True:
+        if decision != 'approve' or not session.get('authenticated'):
+            return jsonify(error='Only a web administrator can approve and trust.'), 403
+        from backend import trusted_destinations as registry
+        import time
+
+        def save(pa):
+            candidate = (pa.safety_result.get('approval_info') or {}).get('trust_candidate')
+            kind = {'bash': 'bash', 'runpy': 'python', 'python': 'python'}.get(pa.tool_name)
+            code = (pa.tool_args.get('script') or pa.tool_args.get('command')) if kind == 'bash' else pa.tool_args.get('code')
+            if (not candidate or time.time() - pa.created_at >= 300
+                    or candidate != registry.identify(code, kind)):
+                raise ValueError('This approval is not eligible for destination trust.')
+            registry.change(db, session.get('_user_id') or 'admin', candidate, approval=pa)
+    try:
+        success = approval_registry.resolve(approval_id, decision, resolved_by='user:web', before_resolve=save)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
     if not success:
         return jsonify({'error': 'Approval already resolved'}), 409
 

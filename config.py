@@ -350,6 +350,13 @@ AGENT_STREAM_THINKING = _get_env_bool("AGENT_STREAM_THINKING", True)
 AGENT_PARALLEL_TOOL_WAIT_TIMEOUT = _get_env_int(
     "AGENT_PARALLEL_TOOL_WAIT_TIMEOUT", 300, min_val=1, max_val=3600)
 
+# Keep a stable core and expose infrequent tools through turn-local discovery.
+SELECTIVE_TOOL_EXPOSURE = _get_env_bool("SELECTIVE_TOOL_EXPOSURE", True)
+DEDUPLICATE_SKILL_CONTEXT = _get_env_bool("DEDUPLICATE_SKILL_CONTEXT", True)
+TOOL_RESULT_PAGING = _get_env_bool("TOOL_RESULT_PAGING", True)
+# Opt in only after verifying task accuracy with the target reasoning model.
+REUSE_OVER_BUDGET_READS = _get_env_bool("REUSE_OVER_BUDGET_READS", False)
+
 # Same-turn context projection. Enforced mode sends the validated bounded payload;
 # shadow mode emits attribution while sending canonical messages, and off disables
 # compaction. Projection failures always fail open to canonical messages.
@@ -410,6 +417,20 @@ ROOT_FS_SCAN_GUARD_ENABLED = _get_env_bool("RFS_GUARD_DISABLED", False, invert=T
 # setting polling_guard_enabled can override this at runtime via the
 # System > Settings UI (like the long-running guard).
 POLLING_GUARD_ENABLED = _get_env_bool("POLL_GUARD_DISABLED", False, invert=True)
+
+# Monitor-aware read guard -- True unless MONITOR_READ_GUARD_DISABLED=1.
+# When a session already has an active monitor on a log file or background job,
+# a bash call whose whole content is a read-only poll of that target is refused
+# with a nudge instead of being executed: the monitor resumes the session exactly
+# once with the result, so re-reading cannot learn anything new. The decision is
+# based on the monitor registry, not on script-text heuristics (see
+# backend/tools/lib/monitor_read_guard.py). Like the polling guard this lives
+# outside the safety pipeline, honours `_skip_safety`, and is also switched off
+# by the `polling_guard_enabled` DB setting (System > Settings UI) — an operator
+# who silenced the polling nudge does not expect a second one here. This flag is
+# the env-level kill switch (MONITOR_READ_GUARD_DISABLED=1).
+MONITOR_READ_GUARD_ENABLED = _get_env_bool(
+    "MONITOR_READ_GUARD_DISABLED", False, invert=True)
 
 # ---- WhatsApp safe outbound delivery (global, system-wide) ----
 # These settings apply to ALL agents using WhatsApp channels.

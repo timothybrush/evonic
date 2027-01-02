@@ -465,7 +465,10 @@ def _build_static_prompt(agent: Dict[str, Any]) -> str:
             parts.append("(none yet)")
         if _has_file_tools:
             parts.append(
-                "They live in `/_self/skills/<id>/`. When a learned skill turns out "
+                "Use file tools only (never bash or runpy) under `/_self/skills/<id>/`. "
+                "For a new skill, write both `skill.json` (JSON with id matching the folder, "
+                "name, description and brief) and `SYSTEM.md` (instructions). "
+                "When a learned skill turns out "
                 "wrong or outdated, fix its files there right away so the next run "
                 "does not repeat the problem."
             )
@@ -646,12 +649,15 @@ def trail_history_kwargs(agent_id: str) -> dict:
     return {}
 
 
-def build_system_prompt(agent: Dict[str, Any], injected_system_vars: Dict[str, str] = None) -> str:
+def build_system_prompt(agent: Dict[str, Any], injected_system_vars: Dict[str, str] = None,
+                        *, clock_blocks: Optional[List[str]] = None) -> str:
     """Build the system prompt including tool injections and KB file listing.
 
     The static portion (SYSTEM.md, KB files, skills) is cached per-agent and
     invalidated only when underlying files/dirs change (mtime check).
     Dynamic portions (onboarding, datetime) are always re-evaluated.
+    A turn may collect the automatic clock separately for late system injection.
+    Inline placeholders and standalone callers keep their original semantics.
     """
     aid = agent['id']
     eid = _effective_id(agent)
@@ -721,6 +727,9 @@ def build_system_prompt(agent: Dict[str, Any], injected_system_vars: Dict[str, s
         else:
             prompt += f"\n\nYour owner's name is: **{_owner_name}**"
 
+    # Keep the automatic clock after stable workspace, command and artifact
+    # instructions. Explicit template placeholders retain their chosen position.
+    clock_suffix = ""
     if agent.get('inject_datetime'):
         gmt7 = timezone(timedelta(hours=7))
         now = datetime.now(gmt7)
@@ -731,8 +740,8 @@ def build_system_prompt(agent: Dict[str, Any], injected_system_vars: Dict[str, s
         prompt = prompt.replace('{{day}}', now.strftime('%A'))
         # Auto-append datetime block if no inline template vars were present
         if not has_template_vars:
-            prompt += (f"\n\nCurrent date/time: {now.strftime('%A')}, "
-                       f"{now.strftime('%Y-%m-%d')}, {now.strftime('%H:%M:%S')} (WIB/UTC+7)")
+            clock_suffix = (f"\n\nCurrent date/time: {now.strftime('%A')}, "
+                             f"{now.strftime('%Y-%m-%d')}, {now.strftime('%H:%M:%S')} (WIB/UTC+7)")
 
     # Run-as-user awareness: tell agent which user they execute as (no sudo needed).
     # Only the local backend honours run_as_user; an agent with a workplace runs
@@ -944,13 +953,22 @@ def build_system_prompt(agent: Dict[str, Any], injected_system_vars: Dict[str, s
                 "`bash`/`runpy` cannot use `/_self/`."
             )
         prompt += "\n\n## Artifacts Directory\n" + artifacts_note
+        prompt += (
+            "\nFor earlier uploads in this chat, use list_attachments before asking for a resend. "
+            "Use the returned attachment_id with read_attachment. When an upload has a vague "
+            "name or caption, use update_attachment_metadata to save a short, factual name "
+            "and description after inspecting it."
+        )
 
     # Defensive: a literal style placeholder (for example leaked from a raw
     # template copy) must never reach the model.
     if "{communication_style}" in prompt:
         prompt = prompt.replace("{communication_style}", "")
 
-    return prompt
+    if clock_blocks is not None and clock_suffix:
+        clock_blocks.append(clock_suffix.lstrip("\n"))
+        return prompt
+    return prompt + clock_suffix
 
 
 def build_tools(agent: Dict[str, Any], channel_id: Optional[str] = None,

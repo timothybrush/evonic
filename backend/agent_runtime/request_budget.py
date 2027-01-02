@@ -16,6 +16,7 @@ from backend.agent_runtime.active_context import (
     _PRESERVE_VERBATIM_TOOLS, _collect_groups, _eligible, repair_tool_pairs, validate_tool_pairs,
 )
 from backend.llm_usage_events import estimate_context_tokens, estimate_tokens
+from backend.result_pages import reference_stub
 
 _DEFAULT_CONTEXT_WINDOW = 128000
 _PROTOCOL_OVERHEAD = 64
@@ -68,9 +69,11 @@ class RequestBudgetPlan:
     # First call id of the newest tool group whose results were stubbed. Passed
     # back on the next request so the cut is repeated instead of recomputed.
     stub_through: Optional[str] = None
+    tool_followup_added: bool = False
 
     def metrics(self) -> Dict[str, Any]:
         return {"capacity": self.capacity, "input_budget": self.input_budget,
+                "tool_followup_added": self.tool_followup_added,
                 "estimated_tokens": self.estimated_tokens, "local_tokens": self.local_tokens,
                 "output_reserve": self.output_reserve,
                 "thinking_reserve": self.thinking_reserve, "protocol_reserve": self.protocol_reserve,
@@ -138,7 +141,6 @@ def _stub_old_results(messages: List[Dict[str, Any]], excess: int,
     """
     candidates = _collect_groups(messages)[:-_STUB_KEEP_RECENT_GROUPS]
     forced = next((n + 1 for n, group in enumerate(candidates) if _group_id(group) == through), 0) if through else 0
-    stub_tokens = estimate_tokens(_RESULT_STUB)
     out, saved, mark = list(messages), 0, None
     for n, group in enumerate(candidates):
         if n >= forced and saved >= excess:
@@ -149,9 +151,10 @@ def _stub_old_results(messages: List[Dict[str, Any]], excess: int,
             content = out[i].get("content")
             if not content or content == _RESULT_STUB or (isinstance(content, str) and len(content) <= len(_RESULT_STUB)):
                 continue
+            stub = reference_stub(content) or _RESULT_STUB
             if n >= forced:
-                saved += estimate_context_tokens([out[i]]) - stub_tokens
-            out[i] = {**out[i], "content": _RESULT_STUB}
+                saved += estimate_context_tokens([out[i]]) - estimate_tokens(stub)
+            out[i] = {**out[i], "content": stub}
             mark = _group_id(group)
     return (out, mark) if mark else None
 
@@ -189,7 +192,8 @@ def plan_request(messages: Sequence[Dict[str, Any]], tools: Optional[Sequence[Di
                  tool_choice: Any = None, context_window: Any = None, max_tokens: Any = None,
                  thinking_budget: Any = None, safety_margin: Any = 512,
                  enforce: bool = True, force_reduction: bool = False,
-                 calibration: Any = None, stub_through: Optional[str] = None) -> RequestBudgetPlan:
+                 calibration: Any = None, stub_through: Optional[str] = None,
+                 tool_followup: Optional[str] = None) -> RequestBudgetPlan:
     """Build a fit payload by monotonic reductions or return an irreducible plan.
 
     ``calibration`` is the provider-reported / locally-estimated prompt size of
@@ -214,6 +218,7 @@ def plan_request(messages: Sequence[Dict[str, Any]], tools: Optional[Sequence[Di
     ratio = _calibration(calibration)
     stage = "initial"
     diagnostic = None
+    followup_added = False
 
     def _plan(*, plan_messages: List[Dict[str, Any]], plan_tools: Optional[List[Dict[str, Any]]],
               plan_choice: Any, input_budget: int, estimated: int, plan_stage: str,
@@ -226,7 +231,8 @@ def plan_request(messages: Sequence[Dict[str, Any]], tools: Optional[Sequence[Di
             thinking, protocol, multimodal, safety, plan_stage, fit, why,
             _fingerprint(plan_messages, plan_tools or [], plan_choice, capacity, plan_stage),
             output_requested, output_clamped,
-            local_tokens=local_tokens, stub_through=plan_stub_through)
+            local_tokens=local_tokens, stub_through=plan_stub_through,
+            tool_followup_added=followup_added)
 
     def _protocol_reject(reject_stage: str) -> RequestBudgetPlan:
         """Report a structural protocol defect -- never a size verdict."""
@@ -251,15 +257,25 @@ def plan_request(messages: Sequence[Dict[str, Any]], tools: Optional[Sequence[Di
         except ValueError:
             return _protocol_reject("invalid_tool_protocol_after_repair")
         stage = "tool_protocol_repair"
+        tool_followup = None
     if not enforce:
         stub_through = None
     if stub_through:
         stubbed = _stub_old_results(copied_messages, 0, stub_through)
         if stubbed is not None:
             copied_messages, stage = stubbed[0], "tool_results"
+    # Only add a transient follow-up after a complete tool batch. Drop it
+    # before reducing any real context, especially the user's actual request.
+    if tool_followup and copied_messages and copied_messages[-1].get("role") == "tool":
+        copied_messages.append({"role": "user", "content": tool_followup})
+        followup_added = True
     while True:
         local = estimate_context_tokens(copied_messages, copied_tools) + estimate_tokens(json.dumps(tool_choice, default=str))
         estimated = math.ceil(local * ratio)
+        if followup_added and (estimated > budget or force_reduction):
+            copied_messages.pop()
+            followup_added = False
+            continue
         if not enforce or (estimated <= budget and not force_reduction):
             return _plan(plan_messages=copied_messages, plan_tools=copied_tools or None,
                          plan_choice=tool_choice, input_budget=budget, estimated=estimated,

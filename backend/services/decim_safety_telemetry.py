@@ -22,11 +22,19 @@ mode/configuration, rewrite execution history, or affect an in-flight decision.
 """
 from __future__ import annotations
 
+import json
 import logging
-import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
+
+from backend.services.secret_redaction import (
+    REDACTED as _REDACTED,
+    _KEY_ASSIGNMENT,
+    _KEY_NAME,
+    _SECRET_PATTERNS,
+    _redact,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,49 +58,6 @@ _FINAL_TO_LEVEL = {"allow": "safe", "review": "requires_approval", "block": "dan
 # Command preview limits (approved: 1000 chars, secrets redacted).
 MAX_COMMAND_PREVIEW = 1000
 _TRUNCATION_MARK = "… [truncated]"
-_REDACTED = "[REDACTED]"
-
-# Credential-bearing key names.  A shell environment variable carries an
-# arbitrary identifier prefix/suffix (``PGPASSWORD``, ``MYSQL_PWD``,
-# ``NPM_TOKEN``, ``DOCKER_PASSWORD``, ``AWS_SECRET_ACCESS_KEY``), so anchoring
-# the keyword with ``\b`` misses every one of them: the boundary sits before
-# ``PG``, not before ``PASSWORD``.  Allow identifier characters on both sides.
-_KEY_NAME = (
-    r"(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|credential)"
-)
-_KEY_ASSIGNMENT = (
-    r"(?i)(?<![A-Za-z0-9])([A-Za-z0-9_.-]*" + _KEY_NAME + r"[A-Za-z0-9_.-]*)"
-    r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|`[^`]*`|[^\s;&|]+)"
-)
-
-_SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    # password=..., PGPASSWORD=..., MYSQL_PWD=..., NPM_TOKEN=..., api_key=..., ...
-    (re.compile(_KEY_ASSIGNMENT), r"\1\2" + _REDACTED),
-    # --password value / --password=value / --npm-token value / --api-key=value
-    (re.compile(
-        r"(?i)(--[a-z0-9-]*(?:pass(?:word|wd)?|token|api[-_]?key|secret)[a-z0-9-]*(?:=|\s+))"
-        r"(\"[^\"]*\"|'[^']*'|[^\s]+)"),
-     r"\1" + _REDACTED),
-    # mysql style -pSECRET (no space)
-    (re.compile(r"(?i)(\bmysql\b[^\n]*?\s-p)([^\s]+)"), r"\1" + _REDACTED),
-    # Authorization: Bearer xyz / Bearer xyz
-    (re.compile(r"(?i)\b(authorization\s*:\s*)?(bearer|basic|token)\s+[A-Za-z0-9._~+/=\-]{8,}"),
-     lambda m: (m.group(1) or "") + m.group(2) + " " + _REDACTED),
-    # PEM private key blocks
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
-     "[REDACTED PRIVATE KEY]"),
-    # scheme://user:pass@host
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^\s:/@]+):([^\s@/]+)@"), r"\1\2:" + _REDACTED + "@"),
-    # JWTs
-    (re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\b"), _REDACTED),
-]
-
-
-def _redact(text: str) -> str:
-    """Apply every credential pattern.  Idempotent."""
-    for pattern, repl in _SECRET_PATTERNS:
-        text = pattern.sub(repl, text)
-    return text
 
 
 def _cut_without_splitting_marker(text: str, keep: int) -> str:
@@ -209,7 +174,7 @@ _EVENT_COLUMNS = [
     "final_level", "decision_source", "agreement", "fallback_reason", "error_category",
     "final_unsafe", "model_unsafe", "deterministic_unsafe", "disposition",
     "command_fingerprint", "command_length", "correlation_id", "expires_at", \
-            "detection_type", "detection_command", "agent_id", "hmads_duration_ms",
+            "detection_type", "detection_command", "agent_id", "hmads_duration_ms", "decision_details",
 ]
 
 
@@ -231,6 +196,7 @@ def record_comparison(
     correlation_id: str | None = None,
     final_level: str | None = None,
     hmads_duration_ms: int | None = None,
+    decision_details: dict | None = None,
 ) -> str | None:
     """Insert one sanitized comparison event.  Returns the event id or None.
 
@@ -261,6 +227,14 @@ def record_comparison(
         retention_days = int(getattr(settings, "retention_days", 30) or 30)
         expires_at = _iso(_now() + timedelta(days=retention_days))
         categories = deterministic.get("blocked_patterns") or []
+        details = dict(decision_details or {})
+        if final_level == "requires_approval" and not details.get("reason"):
+            if det_level == "requires_approval":
+                details["reason"] = "HMADS requires approval for " + (", ".join(categories) or "the combined rule score") + "."
+            elif model_decision == "review":
+                details["reason"] = "The decision model requested manual review."
+            else:
+                details["reason"] = "The safety policy requires manual review."
 
         with _connect() as conn:
             epoch = _current_epoch(conn)
@@ -273,8 +247,8 @@ def record_comparison(
                 "final_level, decision_source, agreement, fallback_reason, error_category, "
                 "final_unsafe, model_unsafe, deterministic_unsafe, disposition, "
                 "command_fingerprint, command_length, correlation_id, expires_at, "
-                "detection_type, detection_command, agent_id, hmads_duration_ms"
-                ") VALUES (" + ", ".join("?" for _ in range(35)) + ")",
+                "detection_type, detection_command, agent_id, hmads_duration_ms, decision_details"
+                ") VALUES (" + ", ".join("?" for _ in range(len(_EVENT_COLUMNS))) + ")",
                 (
                     event_id, occurred, epoch, mode, tool_type, _execution_boundary(agent_context),
                     1 if getattr(settings, "enabled", False) else 0,
@@ -294,7 +268,7 @@ def record_comparison(
                     correlation_id, expires_at,
                     detection_label(deterministic, model_decision, accepted=accepted),
                     command_preview(code),
-                    (agent_context or {}).get("id"), hmads_duration_ms,
+                    (agent_context or {}).get("id"), hmads_duration_ms, json.dumps(details),
                 ),
             )
             conn.execute(
@@ -331,7 +305,9 @@ def update_disposition(event_id: str | None, disposition: str) -> bool:
 
 
 def _row_to_dict(row, columns: list[str]) -> dict[str, Any]:
-    return {name: row[idx] for idx, name in enumerate(columns)}
+    result = {name: row[idx] for idx, name in enumerate(columns)}
+    result["decision_details"] = json.loads(result.get("decision_details") or "{}")
+    return result
 
 
 # Which engine's verdict became final.  DMSS decides only when its accepted
@@ -342,13 +318,16 @@ _DMSS_SOURCES = ("decim", "decision_profile")
 
 def decided_by(decision_source: str | None, model_decision: str | None,
                final_level: str | None) -> str:
+    if decision_source in {"command_guard", "ssh_guard"}:
+        return "dmss"
     if decision_source in _DMSS_SOURCES and _FINAL_TO_LEVEL.get(model_decision) == final_level:
         return "dmss"
     return "hmads"
 
 
 _DECIDED_BY_SQL = (
-    "(CASE WHEN e.decision_source IN ('decim', 'decision_profile') AND e.final_level = "
+    "(CASE WHEN e.decision_source IN ('command_guard', 'ssh_guard') THEN 'dmss' "
+    "WHEN e.decision_source IN ('decim', 'decision_profile') AND e.final_level = "
     "(CASE e.model_decision WHEN 'allow' THEN 'safe' WHEN 'review' THEN 'requires_approval' "
     "WHEN 'block' THEN 'dangerous' END) THEN 'dmss' ELSE 'hmads' END)"
 )

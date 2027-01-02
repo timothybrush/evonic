@@ -202,6 +202,24 @@ WORKER_JOIN_MIN_TIMEOUT = 0.1       # Minimum timeout per worker join iteration 
 DEFAULT_BUFFER_SECONDS = 2          # Default message buffering delay when agent has no config (seconds)
 
 
+def _initial_agent_state(agent, messages) -> AgentState:
+    """Ask the classifier only when it can change the initial mode."""
+    if agent.get('is_subagent'):
+        return AgentState(mode="execute", auto_trivial=True)
+    if agent.get('always_execute'):
+        return AgentState(always_execute=True)
+
+    from backend.task_classifier import classify_task
+    content = next((m.get('content', '') for m in reversed(messages)
+                    if m.get('role') == 'user'), '')
+    if isinstance(content, list):
+        content = next((part.get('text', '') for part in content
+                        if isinstance(part, dict) and part.get('type') == 'text'), '')
+    if classify_task(content) == "trivial":
+        return AgentState(mode="execute", auto_trivial=True)
+    return AgentState()
+
+
 def _llm_log_path(agent_id: str) -> str:
     return os.path.join(_LOGS_DIR, 'agents', agent_id, 'llm.log')
 
@@ -483,6 +501,21 @@ class SessionContext:
     trigger_metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+# A channel may defer starting a turn until it has inspected the saved burst.
+BufferGate = Callable[[SessionContext, int, int], bool]
+
+
+class _MessageTimer(threading.Timer):
+    """Debounce one session, carrying only the saved message range across resets."""
+
+    def __init__(self, delay, callback, task, gate, message_id):
+        super().__init__(delay, callback, args=(self,))
+        self.daemon = True
+        self.task = task
+        self.gate = gate
+        self.first_id = self.last_id = message_id
+
+
 class _QueueTask:
     """A unit of work for the message processing queue."""
     __slots__ = ('agent', 'ctx', 'send_via_channel', 'result', 'event')
@@ -697,7 +730,7 @@ class _LLMSerializer:
         Deadlock risk: NONE — neither is ever held while acquiring
         the other.  Both are short-held (< duration of the operation).
 
-        _summarize_active invariant: the set contains session_ids that
+        _summarize_active invariant: the set contains (agent_id, session_id) pairs that
         currently have a summarization task in flight.  It is modified
         only while holding _summarize_guard.
 
@@ -706,9 +739,7 @@ class _LLMSerializer:
     """
 
     def __init__(self) -> None:
-        # session_ids with active summarization tasks.
-        # Guarded by _summarize_guard — prevents concurrent summarization
-        # runs from overlapping (at most one summarization at a time).
+        # At most one summarization per (agent_id, session_id), guarded below.
         self._summarize_active: set = set()
         self._summarize_guard = threading.Lock()
 
@@ -949,8 +980,13 @@ class AgentRuntime:
         # Guarded by _buffer_lock — handle_message and request_stop may
         # concurrently create or cancel timers for the same session.
         self._buffer_timers: Dict[str, threading.Timer] = {}
-        self._buffer_lock = threading.Lock()
+        # Buffer expiry atomically checks timer ownership and marks the task queued.
+        self._buffer_lock = threading.RLock()
         self._workers: list[threading.Thread] = []
+        # (agent_id, session_id) of turns cut off by the previous process; the
+        # startup unreplied-chat scan resumes these even when the chat tail is
+        # an intermediate/tool entry rather than a user message.
+        self.restart_interrupted: set[tuple[str, str]] = set()
         background_enabled = not (
             os.environ.get('EVONIC_TESTING') == '1'
             or os.environ.get('EVONIC_SMOKE_TEST') == '1'
@@ -961,6 +997,7 @@ class AgentRuntime:
                 interrupted = realtime_store.interrupt_stale_turns()
                 if interrupted:
                     _logger.warning("Marked %d turn(s) interrupted after restart", len(interrupted))
+                self.restart_interrupted = {(t['agent_id'], t['session_id']) for t in interrupted}
             except Exception as exc:
                 _logger.error("Failed to recover durable active turns: %s", exc)
             # Read worker count from DB (user-configurable), fall back to config default
@@ -1471,7 +1508,8 @@ class AgentRuntime:
                        video_url: Optional[str] = None,
                        metadata: Optional[Dict[str, Any]] = None,
                        skip_buffer: bool = False,
-                       session_id: Optional[str] = None) -> Dict[str, Any]:
+                       session_id: Optional[str] = None,
+                       buffer_gate: Optional[BufferGate] = None) -> Dict[str, Any]:
         """Process an incoming user message. Always queued for processing.
 
         - With buffer: debounce rapid messages, queue when timer fires.
@@ -1485,6 +1523,8 @@ class AgentRuntime:
             skip_buffer: If True, bypass message buffering even if the agent has
                 message_buffer_seconds set. Used by API routes that need a synchronous
                 response (e.g. /chat/completions).
+            buffer_gate: Inspect saved messages once at buffer expiry before starting
+                a channel turn. A rejected burst stays in history without an ack.
             session_id: Existing owned session to use instead of resolving one from
                 external_user_id and channel_id.
         """
@@ -1502,10 +1542,14 @@ class AgentRuntime:
             if matched:
                 return {"response": ack or '', "tool_trace": []}
 
-        _logger.info(
-            "[handle_message] agent=%s sender=%s msg_preview=%.80r",
-            agent_id, external_user_id, message,
-        )
+        # Keep WhatsApp group messages and internal monitor commands out of log previews.
+        if ((metadata or {}).get('monitor_id')
+                or (channel_id and (message or '').startswith('[WhatsApp group'))):
+            _logger.info("[handle_message] agent=%s sender=%s chars=%d",
+                         agent_id, external_user_id, len(message or ''))
+        else:
+            _logger.info("[handle_message] agent=%s sender=%s msg_preview=%.80r",
+                         agent_id, external_user_id, message)
 
         agent = db.get_agent(agent_id)
         db_agent_id = agent_id  # Default: agent's own per-agent chat DB
@@ -1790,6 +1834,15 @@ class AgentRuntime:
             'role': 'user',
         })
 
+        buffer_seconds = agent.get('message_buffer_seconds', DEFAULT_BUFFER_SECONDS) or 0
+        if buffer_gate is not None:
+            # Passive channel traffic must not inject into an active loop, consume
+            # an escalation or emit a busy acknowledgement before classification.
+            task = _QueueTask(agent, SessionContext(session_id, external_user_id, channel_id,
+                                                    trigger_metadata=meta), send_via_channel=True)
+            self._schedule_buffer(task, buffer_seconds, message_id, buffer_gate)
+            return {"response": None, "buffered": True, "message_id": message_id}
+
         # A plain human reply in the exact originating session resumes the
         # delegated agent that requested it. Save and emit it above for complete
         # history, then stop the originating agent from processing it as a new turn.
@@ -1946,7 +1999,6 @@ class AgentRuntime:
 
         # Message buffering: debounce rapid messages, then queue
         # Skip when skip_buffer=True (e.g. API routes need synchronous response)
-        buffer_seconds = agent.get('message_buffer_seconds', DEFAULT_BUFFER_SECONDS) or 0
         if buffer_seconds > 0 and not skip_buffer:
             _logger.info(
                 "[handle_message] agent=%s session=%s — buffering for %ss.",
@@ -1956,21 +2008,7 @@ class AgentRuntime:
                                                     session_db_agent_id=db_agent_id if is_subagent else None,
                                                     trigger_metadata=meta),
                               send_via_channel=True)
-            self._mark_task_queued(task)
-            timer = threading.Timer(buffer_seconds, self._enqueue_buffered, args=(task,))
-            timer.daemon = True
-            with self._buffer_lock:
-                if session_id in self._buffer_timers:
-                    self._buffer_timers[session_id].cancel()
-                self._buffer_timers[session_id] = timer
-            try:
-                timer.start()
-            except Exception:
-                # If start() fails, cancel the timer and remove it from the dict
-                with self._buffer_lock:
-                    self._buffer_timers.pop(session_id, None)
-                self._fail_queued_task(task, 'buffer_timer_failed')
-                raise
+            self._schedule_buffer(task, buffer_seconds, message_id)
             return {
                 "response": None, "buffered": True, "tool_trace": [], "timeline": [],
                 "message_id": message_id,
@@ -2013,18 +2051,55 @@ class AgentRuntime:
         })
         return result
 
-    def _enqueue_buffered(self, task: '_QueueTask') -> None:
-        """Queue a buffered task, cleaning up its timer even on failure."""
+    def _schedule_buffer(self, task: _QueueTask, seconds: float, message_id: int,
+                         gate: Optional[BufferGate] = None) -> None:
+        sid = task.ctx.session_id
+        with self._buffer_lock:
+            previous = self._buffer_timers.get(sid)
+            if previous:
+                previous.cancel()
+            same_channel = (isinstance(previous, _MessageTimer)
+                            and previous.task.ctx.channel_id == task.ctx.channel_id)
+            if same_channel and previous.gate is None:
+                # A live settings change must not gate an already accepted turn.
+                gate = None
+            timer = _MessageTimer(seconds, self._enqueue_buffered, task, gate, message_id)
+            if same_channel and gate is not None and previous.gate == gate:
+                # Concurrent callbacks can finish saving out of order.
+                timer.first_id = min(previous.first_id, message_id)
+                timer.last_id = max(previous.last_id, message_id)
+            if gate is None:
+                self._mark_task_queued(task)
+            self._buffer_timers[sid] = timer
+            try:
+                timer.start()
+            except Exception:
+                self._buffer_timers.pop(sid, None)
+                if gate is None:
+                    self._fail_queued_task(task, 'buffer_timer_failed')
+                raise
+
+    def _enqueue_buffered(self, timer: _MessageTimer) -> None:
+        task = timer.task
+        sid = task.ctx.session_id
+        with self._buffer_lock:
+            if self._buffer_timers.get(sid) is not timer:
+                return
         try:
+            # Never hold the runtime lock during model I/O. A reset or stop
+            # during inference supersedes this result, including a positive one.
+            accepted = timer.gate is None or timer.gate(task.ctx, timer.first_id, timer.last_id)
             with self._buffer_lock:
-                self._buffer_timers.pop(task.ctx.session_id, None)
+                if self._buffer_timers.get(sid) is not timer:
+                    return
+                self._buffer_timers.pop(sid)
+                if accepted:
+                    self._put_task(task, already_queued=timer.gate is None)
         except Exception:
-            pass  # Timer may already be gone; the context manager handles cleanup
-        try:
-            self._put_task(task, already_queued=True)
-        except Exception:
-            _logger.error("Failed to enqueue buffered task for session %s: %s",
-                          task.ctx.session_id, traceback.format_exc())
+            with self._buffer_lock:
+                if self._buffer_timers.get(sid) is timer:
+                    self._buffer_timers.pop(sid)
+            _logger.exception("Failed to enqueue buffered task for session %s", sid)
 
     def _process_and_respond(self, agent: dict, ctx: SessionContext) -> dict:
         """Build messages from DB, call LLM, trigger summarization, return response.
@@ -2329,18 +2404,26 @@ class AgentRuntime:
             _prefetch = self._prefetcher.try_get(
                 ctx.session_id, summary_watermark=summary_watermark,
                 context_epoch=_turn_context_epoch)
-        if _prefetch and _prefetch.agent_id == agent_id:
+        _clock_blocks = []
+        if _prefetch and _prefetch.matches_turn(ctx, agent, db_agent_id):
             system_prompt = _prefetch.system_prompt
             tools = _prefetch.tools
             # Use prefetched messages as the base, then append fresh user message below
-            messages = _prefetch.messages
-            # Skip the heavy build phase — tools and system_prompt are already ready
+            messages = list(_prefetch.messages)
+            if agent.get('inject_datetime'):
+                # Both inline templates and the automatic clock must reflect
+                # this turn, never the time of background prefetch.
+                system_prompt = _ctx.build_system_prompt(agent, clock_blocks=_clock_blocks)
+                messages[0] = {"role": "system", "content": system_prompt}
+            # The tools and history have already been built.
             _tools_prebuilt = tools
             _agent_ctx_prebuilt = _prefetch.agent_context
             _used_prefetch = True
             _logger.debug("Turn prefetch HIT for session %s — skipping context build", ctx.session_id)
         else:
-            system_prompt = _ctx.build_system_prompt(agent, injected_system_vars=agent.get('injected_system_vars'))
+            system_prompt = _ctx.build_system_prompt(
+                agent, injected_system_vars=agent.get('injected_system_vars'),
+                clock_blocks=_clock_blocks)
             tools = _ctx.build_tools(agent, channel_id=ctx.channel_id,
                                      session_id=ctx.session_id)
             _used_prefetch = False
@@ -2585,18 +2668,11 @@ class AgentRuntime:
                 if chan_instr:
                     messages.insert(1, {"role": "system", "content": chan_instr})
 
-        # Inject trusted channel sender identity for eligible human-facing sessions.
-        # Skip if already present (e.g. via prefetcher) to avoid duplicate blocks.
-        _already_injected = any(
-            "## Current User" in (m.get("content") or "")
-            for m in messages[:6]
-        )
-        if not _already_injected:
-            user_id_ctx = _ctx.build_user_identity_context(
-                ctx.channel_id, ctx.external_user_id,
-            )
-            if user_id_ctx:
-                messages.insert(1, {"role": "system", "content": user_id_ctx})
+        # Render once on both paths. A heading inside user-controlled history
+        # must never suppress the trusted channel sender identity.
+        user_id_ctx = _ctx.build_user_identity_context(ctx.channel_id, ctx.external_user_id)
+        if user_id_ctx:
+            messages.insert(1, {"role": "system", "content": user_id_ctx})
 
         # Build tool definitions (use prefetched if available)
         if _used_prefetch:
@@ -2604,8 +2680,7 @@ class AgentRuntime:
             assigned_tool_ids = list(_agent_ctx_prebuilt.get('assigned_tool_ids', []))
             agent_context = dict(_agent_ctx_prebuilt)  # shallow copy to allow mutations
         else:
-            tools = _ctx.build_tools(agent, channel_id=ctx.channel_id)
-
+            # Reuse the session-scoped tool list built above, including plugin suppression.
             # Build agent context for tool backends. Explorers use their own
             # configured tool set; everyone else resolves through sim_spec so
             # this allowlist matches what build_tools() exposed to the model.
@@ -2762,6 +2837,8 @@ class AgentRuntime:
                 'enable_cmp': bool(agent.get('enable_cmp')) and bool(agent.get('enable_agent_state')),
                 'workplace_switch_enabled': bool(agent.get('workplace_switch_enabled')),
             }
+        if _clock_blocks:
+            agent_context['_turn_clock'] = _clock_blocks[0]
         _last_user = chatlog.get_last_entry(types=frozenset({'user'}))
         assigned_tool_ids, tools = _apply_restart_origin_guard(
             agent_context, assigned_tool_ids, tools,
@@ -2853,26 +2930,12 @@ class AgentRuntime:
 
         # Agent state: restore or create, then check for user approval
         if agent.get('enable_agent_state'):
-            ms = self._restore_agent_state(db_agent_id, session_id=ctx.session_id)
+            # Delegated tasks always start fresh, independent of any prior plan.
+            ms = (None if agent.get('is_subagent') else
+                  self._restore_agent_state(db_agent_id, session_id=ctx.session_id))
             is_new_session = ms is None
             if is_new_session:
-                # Classify task complexity to decide initial mode
-                from backend.task_classifier import classify_task
-                _user_text = ""
-                for _msg in reversed(messages):
-                    if _msg.get('role') == 'user':
-                        _c = _msg.get('content', '')
-                        if isinstance(_c, list):
-                            _user_text = next(
-                                (p.get('text', '') for p in _c
-                                 if isinstance(p, dict) and p.get('type') == 'text'), '')
-                        else:
-                            _user_text = _c
-                        break
-                if classify_task(_user_text) == "trivial":
-                    ms = AgentState(mode="execute", auto_trivial=True, always_execute=bool(agent.get('always_execute')))
-                else:
-                    ms = AgentState(always_execute=bool(agent.get('always_execute')))
+                ms = _initial_agent_state(agent, messages)
             # Hybrid approval: only check if state was restored (agent already presented a plan).
             # Skip for new sessions so the first user message never auto-approves a non-existent plan.
             if not is_new_session and ms.mode == 'plan':
@@ -2939,10 +3002,6 @@ class AgentRuntime:
                     from backend.agent_runtime.llm_loop import _persist_agent_state_split
                     _persist_agent_state_split(ms, agent_id, ctx.session_id, db_agent_id)
 
-            # Sub-agents receive delegated tasks from their parent and
-            # should never require plan/approval cycles. Force execute mode.
-            if agent.get('is_subagent'):
-                ms = AgentState(mode="execute", auto_trivial=True)
             agent_context['agent_state'] = ms
 
         # --- Staleness detection ---
@@ -3055,6 +3114,7 @@ class AgentRuntime:
                     inject_queue=self._get_inject_queue(ctx.session_id),
                     session_db_agent_id=db_agent_id,
                     context_epoch=_turn_context_epoch,
+                    get_context_epoch=self.get_context_epoch,
                 )
         finally:
             if _sa_heartbeat:
@@ -3141,6 +3201,7 @@ class AgentRuntime:
             llm_log_path=_llm_log_path(agent['id']),
             inject_queue=self._get_inject_queue(session_id),
             context_epoch=self.get_context_epoch(session_id),
+            get_context_epoch=self.get_context_epoch,
         )
 
     def process_in_session(self, processing_agent_id: str, session_id: str,
@@ -3221,32 +3282,12 @@ class AgentRuntime:
         return entry
 
     def _restore_agent_state(self, agent_id: str, session_id: str = None) -> Optional['AgentState']:
-        """Restore agent state, merging per-session and global fields.
-
-        When session_id is provided:
-          - Per-session fields (mode/tasks/plan_file/states/auto_trivial) come from session_state.
-          - Global fields come from agent_state (__agent__).
-          - They are merged into a single AgentState object.
-
-        When session_id is None:
-          - Only global fields are loaded from agent_state.
-        """
-        import json as _json
-
-        agent_content = db.get_agent_state(agent_id=agent_id)
-        agent_data = _json.loads(agent_content) if agent_content else {}
-
-        if session_id:
-            session_content = db.get_session_state(session_id, agent_id=agent_id)
-            session_data = _json.loads(session_content) if session_content else {}
-            # Merge: session fields override global defaults.
-            merged = {**agent_data, **session_data}
-        else:
-            merged = agent_data
-
-        if merged:
-            return AgentState.deserialize(_json.dumps(merged))
-        return None
+        """Restore only session-owned state for chat. Model fallback is resolved separately."""
+        raw = (db.get_session_state(session_id, agent_id=agent_id)
+               if session_id is not None else db.get_agent_state(agent_id=agent_id))
+        if not raw:
+            return None
+        return AgentState.deserialize(raw) if json.loads(raw) else None
 
     _APPROVAL_RE = re.compile(
         r'\b(lanjut|ok|oke|approved|approve|setuju|go ahead|proceed|execute|'

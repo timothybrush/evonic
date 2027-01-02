@@ -12,8 +12,15 @@ import threading
 import uuid
 import requests
 from typing import Dict, Any, Optional
-from backend.channels.base import BaseChannel, strip_system_tags, unique_attachment_path
+from backend.channels.base import BaseChannel, strip_system_tags
+from backend.tools.lib.decision_runtime import redact_decision_text
+from backend.channels.whatsapp_group_reply import (
+    GroupMembers, GroupReplyDecision, addresses_member, decide_group_reply, requires_group_mention,
+)
 from backend.channels.whatsapp_dispatcher import WhatsAppOutboundDispatcher
+from backend.channels.attachment_protection import (
+    MIB, download_limit, downloads, file_limit, media_limits, save_attachment, vision_image_url,
+)
 from backend.channels.text_utils import split_message as _split_message
 
 _logger = logging.getLogger(__name__)
@@ -24,9 +31,33 @@ _BRIDGE_DIR = os.path.join(os.path.dirname(__file__), 'whatsapp-bridge')
 
 
 def _proc_info(pid: int):
-    """(ppid, command line) of a live process, or None. Uses ps so it works on Linux and macOS."""
+    """(ppid, command line) of a live process, or None.
+
+    Reads procfs first: the app runs in containers that may not ship ``ps`` at
+    all, and a missing/failing ps used to look exactly like a dead owner, so the
+    reaper silently did nothing while every new bridge refused the stale lock.
+    Falls back to ps where procfs is unavailable (macOS, BSD).
+    """
     try:
-        out = subprocess.run(['ps', '-p', str(int(pid)), '-o', 'ppid=,command='],
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if os.path.isdir('/proc'):
+        try:
+            with open(f'/proc/{pid}/cmdline', 'rb') as fh:
+                cmd = fh.read().replace(b'\0', b' ').decode('utf-8', 'replace').strip()
+            with open(f'/proc/{pid}/stat', 'r', encoding='utf-8') as fh:
+                stat = fh.read()
+        except OSError:
+            return None                    # no such process (or it just exited)
+        # Field 4 is ppid, right after "(comm)" which itself may contain spaces.
+        try:
+            ppid = int(stat.rpartition(')')[2].split()[1])
+        except (IndexError, ValueError):
+            return None
+        return (ppid, cmd) if cmd else None   # empty cmdline: kernel thread or zombie
+    try:
+        out = subprocess.run(['ps', '-p', str(pid), '-o', 'ppid=,command='],
                              capture_output=True, text=True, timeout=5).stdout.strip()
     except Exception:
         return None
@@ -37,6 +68,19 @@ def _proc_info(pid: int):
         return int(parts[0]), (parts[1] if len(parts) > 1 else '')
     except ValueError:
         return None
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """True when the PID exists, even if it belongs to another user (EPERM)."""
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def reap_orphan_bridge(session_dir: str, *, proc_info=_proc_info, kill=os.kill, sleep=time.sleep,
@@ -59,7 +103,16 @@ def reap_orphan_bridge(session_dir: str, *, proc_info=_proc_info, kill=os.kill, 
         return None
     info = proc_info(pid)
     if not info:
-        return None                       # already gone: the bridge clears the stale lock itself
+        # Either the owner is gone (the bridge clears the stale lock itself) or we
+        # cannot identify the process at all. Never guess: signalling an unknown
+        # PID is worse than refusing to start, so say so out loud instead of
+        # letting the channel fail silently.
+        if _pid_is_alive(pid):
+            _logger.warning(
+                "Cannot identify the process holding %s.owner (PID %s) — leaving the lock alone",
+                os.path.abspath(session_dir), pid,
+            )
+        return None
     ppid, cmd = info
     if 'whatsapp-bridge' not in cmd or 'index.js' not in cmd:
         return None                       # PID was reused by something unrelated
@@ -191,39 +244,11 @@ def _sanitize_attachment_filename(name: str) -> str:
 
 
 def _decode_document_payload(document_data: Any,
-                             max_bytes: int = 10 * 1024 * 1024) -> Optional[Dict[str, Any]]:
-    """Validate and decode bounded bridge document data without trusting metadata."""
-    if not isinstance(document_data, dict):
+                             max_bytes: int = 20 * MIB) -> Optional[Dict[str, Any]]:
+    """Validate a document from the same bounded transport as other media."""
+    document_bytes = _decode_media_bytes(document_data, max_bytes)
+    if not document_bytes:
         return None
-    encoded = document_data.get('base64')
-    if not isinstance(encoded, str) or not encoded:
-        return None
-
-    # Reject oversized data before allocating the decoded byte buffer. Four
-    # base64 characters encode at most three bytes, with a small padding margin.
-    if len(encoded) > ((max_bytes + 2) // 3) * 4:
-        _logger.warning("WhatsApp document rejected before decode: payload exceeds %s bytes",
-                        max_bytes)
-        return None
-    try:
-        document_bytes = base64.b64decode(encoded, validate=True)
-    except (ValueError, TypeError) as exc:
-        _logger.warning("WhatsApp document decode failed: %s", exc)
-        return None
-    if not document_bytes or len(document_bytes) > max_bytes:
-        return None
-
-    declared_length = document_data.get('file_length')
-    if declared_length is not None:
-        try:
-            if int(declared_length) != len(document_bytes):
-                _logger.warning(
-                    "WhatsApp document length mismatch: declared=%s actual=%s",
-                    declared_length, len(document_bytes))
-                return None
-        except (TypeError, ValueError):
-            return None
-
     mime_type = re.sub(
         r'[\x00-\x1f\x7f]', '',
         str(document_data.get('mimetype') or 'application/octet-stream'),
@@ -233,6 +258,42 @@ def _decode_document_payload(document_data: Any,
         'filename': _sanitize_attachment_filename(document_data.get('filename')),
         'mime_type': mime_type,
     }
+
+
+def _decode_media_bytes(media: Any, max_bytes: int) -> Optional[bytes]:
+    """Bound the base64 input before allocating decoded bytes, then check actual size."""
+    if not isinstance(media, dict):
+        return None
+    encoded = media.get('base64')
+    if not isinstance(encoded, str) or not encoded:
+        return None
+
+    # Reject oversized data before allocating the decoded byte buffer. Four
+    # base64 characters encode at most three bytes, with a small padding margin.
+    if len(encoded) > ((max_bytes + 2) // 3) * 4:
+        _logger.warning("WhatsApp media rejected before decode: payload exceeds %s bytes",
+                        max_bytes)
+        return None
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (ValueError, TypeError) as exc:
+        _logger.warning("WhatsApp media decode failed: %s", exc)
+        return None
+    if not data or len(data) > max_bytes:
+        return None
+
+    declared_length = media.get('file_length')
+    if declared_length is not None:
+        try:
+            if int(declared_length) != len(data):
+                _logger.warning(
+                    "WhatsApp media length mismatch: declared=%s actual=%s",
+                    declared_length, len(data))
+                return None
+        except (TypeError, ValueError):
+            return None
+
+    return data
 
 
 def _human_size(size_bytes: int) -> str:
@@ -362,6 +423,8 @@ class WhatsAppChannel(BaseChannel):
         self._llm_thinking_handler = None
         # Per-channel secret for authenticating sidecar → server callbacks
         self._callback_secret: str = secrets.token_urlsafe(32)
+        self._group_members = GroupMembers()
+        self.last_group_decision: Optional[GroupReplyDecision] = None
         # Last status pushed by the bridge ('connected' | 'qr_pending' | 'disconnected')
         self._last_bridge_status: Optional[str] = None
         # Maps session-facing external_user_id values to the exact inbound JID.
@@ -394,7 +457,7 @@ class WhatsAppChannel(BaseChannel):
 
     def _remember_jid_route(self, user_id: str, primary: str,
                             alternate: str = '') -> None:
-        """Cache and persist a canonical reply JID plus its alternate identity."""
+        """Remember reply JIDs for this conversation across restarts."""
         if not user_id or not primary:
             return
         self._jid_map[user_id] = primary
@@ -463,12 +526,52 @@ class WhatsAppChannel(BaseChannel):
         message silently."""
         return self.agent_id
 
+    def _media_agent(self, sender, is_group, jid, alt_sender):
+        """Read-only access check. Pairing and pending approvals run on the actual callback."""
+        from models.db import db
+        identity = jid.split('@')[0] if is_group else sender
+        if not db.is_user_allowed(self.channel_id, identity):
+            return None
+        if not is_group and db.needs_name(self.channel_id, sender):
+            return None
+        return self.agent_id
+
+    def media_preflight(self, payload):
+        """Authorize a bounded transfer before the sidecar contacts WhatsApp."""
+        from models.db import db
+        denied = {'max_bytes': 0}
+        kind = payload.get('kind')
+        sender = payload.get('from') or ''
+        jid = payload.get('jid') or ''
+        is_group = jid.endswith('@g.us')
+        if (kind not in ('image', 'video', 'audio', 'document') or not jid or not sender
+                or _is_non_conversational_broadcast(sender, jid)):
+            return denied
+        agent_id = self._media_agent(sender, is_group, jid, payload.get('alt_sender') or '')
+        agent = db.get_agent(agent_id) if agent_id else None
+        if not agent or not agent.get('enabled') or _reject_group_for_agent(agent, is_group):
+            return denied
+        if (is_group and requires_group_mention(agent)
+                and not (payload.get('bot_mentioned') or payload.get('quoted_is_bot'))):
+            return denied
+        limits = media_limits(db)
+        size = download_limit(db, agent_id, kind, limits, vision=agent.get('vision_enabled'))
+        if size <= 0:
+            return denied
+        policy = {'max_bytes': size, 'concurrency': limits['attachment_concurrency']}
+        if payload.get('reserve') is True:
+            token = downloads.acquire(self.channel_id, limits, bridge=True)
+            if not token:
+                return {'max_bytes': 0, 'busy': True}
+            policy['slot'] = token
+        return policy
+
     def _request_group_approval(self, group_id: str, group_name: str) -> None:
         """Create a pending approval for an unapproved group (idempotent).
 
         Unlike DMs, no pairing code is sent into the group — the admin
         approves the group from the channel's Pending Approvals list. Once
-        approved, every group member can chat with the agent via @mention.
+        approved, messages still follow the agent's mention/reply setting.
         The pending entry lives 24h; each new group message recreates it
         after expiry so it stays visible while the group is active.
         """
@@ -847,6 +950,43 @@ class WhatsAppChannel(BaseChannel):
         self._process = None
         _logger.info("WhatsApp channel %s stopped", self.channel_id)
 
+    def _group_reply_allowed(self, db, agent, group, session_id, texts, *, before_id=None):
+        decision = decide_group_reply(db, agent, session_id, texts, before_id=before_id,
+                                      member_names=self._group_members.names(group))
+        if decision.warning and decision != self.last_group_decision:
+            _logger.warning("WhatsApp channel %s: %s", self.channel_id, decision.warning)
+        self.last_group_decision = decision
+        return decision.reply
+
+    def _allow_buffered_group(self, ctx, first_id, last_id):
+        """Recheck access and classify the whole saved burst once at buffer expiry."""
+        from models.db import db
+
+        group = ctx.external_user_id
+        channel = db.get_channel(self.channel_id)
+        if not channel or not channel.get('enabled'):
+            return False
+        agent_id = self._media_agent('', True, group + '@g.us', '')
+        if not agent_id or db.get_session_id(agent_id, group, self.channel_id) != ctx.session_id:
+            return False
+        agent = db.get_agent(agent_id)
+        if (not agent or not agent.get('enabled') or agent.get('dm_only')
+                or not db.is_session_bot_enabled(ctx.session_id, agent_id=agent_id)):
+            return False
+        rows = db.get_messages_between(ctx.session_id, first_id - 1, last_id, agent_id=agent_id)
+        burst = [row for row in rows if row['role'] == 'user'
+                 and 'whatsapp_group_direct' in (row.get('metadata') or {})]
+        if not burst:
+            return False
+        if any(row['metadata']['whatsapp_group_direct'] for row in burst):
+            return True
+        if any(row['metadata'].get('whatsapp_group_other') for row in burst):
+            return False
+        if requires_group_mention(agent):
+            return False
+        return self._group_reply_allowed(db, agent, group, ctx.session_id,
+                                         [row['content'] for row in burst], before_id=first_id)
+
     def handle_callback(self, payload: dict):
         """Process incoming message POSTed by the sidecar."""
         from backend.agent_runtime import agent_runtime
@@ -941,10 +1081,11 @@ class WhatsAppChannel(BaseChannel):
             quoted_text, quoted_message, quoted_is_bot,
             quoted_sender_name, quoted_sender, is_group=is_group)
 
+        preview = redact_decision_text(text or '') if is_group else (text or '')
         _logger.info(
             "WhatsApp callback: sender=%s jid=%s group=%s mentioned=%s quoted_bot=%s text=%r",
             sender, jid, is_group, bot_mentioned, quoted_is_bot,
-            (text[:60] if text else ''))
+            preview[:60])
 
         # Determine message type for debug listener
         msg_type = payload.get('type') or 'text'
@@ -980,7 +1121,7 @@ class WhatsAppChannel(BaseChannel):
             'is_group': is_group,
             'push_name': push_name,
             'group_name': group_name,
-            'text': (text[:200] if text else ''),
+            'text': preview[:200],
             'text_length': len(text or ''),
             'type': msg_type,
             'content_type': payload.get('content_type') or msg_type,
@@ -1013,7 +1154,7 @@ class WhatsAppChannel(BaseChannel):
         agent = db.get_agent(agent_id)
         if _reject_group_for_agent(agent, is_group):
             _logger.info("WhatsApp group message dropped (agent dm_only): agent=%s sender=%s text=%s",
-                         agent_id, sender, text[:80] if text else "")
+                         agent_id, sender, preview[:80])
             return
 
         # Allowlist check — groups use group ID, DMs use individual user ID.
@@ -1022,9 +1163,24 @@ class WhatsAppChannel(BaseChannel):
         if not self._gate_sender(sender, is_group, jid, text, push_name, payload):
             return
 
-        # In groups, only respond when @mentioned or when user replies to a bot message
-        if is_group and not bot_mentioned and not quoted_is_bot:
-            _logger.info("WhatsApp group message dropped (not mentioned): sender=%s text=%s", sender, text[:80] if text else "")
+        addressed_to_bot = bot_mentioned or quoted_is_bot
+        accept_group_messages = is_group and not requires_group_mention(agent)
+        other_mentioned = is_group and payload.get('other_mentioned') is True
+        if is_group:
+            group = jid.split('@')[0]
+            self._group_members.remember(group, sender, push_name)
+            if not quoted_is_bot:
+                self._group_members.remember(group, quoted_sender, quoted_sender_name)
+        if accept_group_messages and not addressed_to_bot and not other_mentioned:
+            # Match only the sender's own text, before adding quotes or attachment
+            # markers. Keep the result in the existing burst metadata, not a roster.
+            matches = payload.get('group_member_names')
+            names = self._group_members.names(group)
+            if isinstance(matches, list):
+                names.extend(matches[:64])
+            other_mentioned = addresses_member(text, names, agent.get('name') or agent_id)
+        if is_group and not addressed_to_bot and not accept_group_messages:
+            _logger.info("WhatsApp group message dropped (not mentioned): sender=%s text=%s", sender, preview[:80])
             return
 
         # Strip the @mention tag from the message text
@@ -1032,60 +1188,29 @@ class WhatsAppChannel(BaseChannel):
             text = re.sub(r'@\d+', '', text).strip()
 
         image_url = None
-        image_bytes = None  # decoded original bytes, persisted as attachment below
-        audio_bytes = None  # decoded original bytes, persisted as attachment below
-        audio_mime = None
-        video_bytes = None  # decoded original bytes, persisted as attachment below
-        video_mime = None
-        document = _decode_document_payload(document_data)
-
-        if image_data:
-            try:
-                image_bytes = base64.b64decode(image_data['base64'])
-            except Exception as e:
-                _logger.error("WhatsApp image decode failed: %s", e)
-            if agent and agent.get('vision_enabled'):
-                if image_bytes:
-                    try:
-                        from io import BytesIO
-                        from PIL import Image
-                        img = Image.open(BytesIO(image_bytes))
-                        if img.mode in ('RGBA', 'LA', 'P'):
-                            img = img.convert('RGB')
-                        buf = BytesIO()
-                        img.save(buf, format='JPEG', quality=85)
-                        b64 = base64.b64encode(buf.getvalue()).decode('utf-8')
-                        image_url = f"data:image/jpeg;base64,{b64}"
-                    except Exception as e:
-                        _logger.error("WhatsApp image conversion failed: %s", e)
-            if not text:
-                text = '[Image]'
-
-        if audio_data:
-            # Audio is attachment-only — agents listen to it via the
-            # transcribe_audio tool instead of inline multimodal input.
-            try:
-                audio_bytes = base64.b64decode(audio_data['base64'])
-                audio_mime = audio_data.get('mimetype', 'audio/ogg')
-            except Exception as e:
-                _logger.error("WhatsApp audio decode failed: %s", e)
-            if not text:
-                text = '[Audio]'
-
-        if video_data:
-            # Video is attachment-only — agents watch it via the describe_video
-            # tool instead of inline multimodal input, which providers reject.
-            try:
-                video_bytes = base64.b64decode(video_data['base64'])
-                video_mime = video_data.get('mimetype') or 'video/mp4'
-            except Exception as e:
-                _logger.error("WhatsApp video decode failed: %s", e)
-            if not text:
-                text = '[Video]'
-
-        if document and not text:
-            text = '[Document]'
-        elif payload.get('document_download_failed') and not text:
+        caption = text.strip()[:500]
+        image_bytes = audio_bytes = video_bytes = document = None
+        if image_data or audio_data or video_data or document_data:
+            limits = media_limits(db)
+            cfg = db.get_agent_attachment_config(agent_id)
+            # At most one media item per message. Recheck type and agent
+            # limits even for callbacks from older bridges.
+            if image_data:
+                image_bytes = _decode_media_bytes(image_data, file_limit(limits, 'image', cfg))
+                if image_bytes and agent and agent.get('vision_enabled'):
+                    image_url = vision_image_url(image_bytes)
+                text = text or ('[Image]' if image_bytes else '[Image skipped]')
+            elif audio_data:
+                audio_bytes = _decode_media_bytes(audio_data, file_limit(limits, 'audio', cfg))
+                text = text or ('[Audio]' if audio_bytes else '[Audio skipped]')
+            elif video_data:
+                video_bytes = _decode_media_bytes(video_data, file_limit(limits, 'video', cfg))
+                text = text or ('[Video]' if video_bytes else '[Video skipped]')
+            elif document_data:
+                document = _decode_document_payload(document_data, file_limit(limits, 'document', cfg))
+                if document and not text:
+                    text = '[Document]'
+        if payload.get('document_download_failed') and not text:
             text = '[Document download failed]'
 
         if not text:
@@ -1094,6 +1219,10 @@ class WhatsAppChannel(BaseChannel):
         if location_data and not text:
             text = _format_location_text(location_data)
 
+        # A mention by itself can call attention to a request we stored silently.
+        if accept_group_messages and bot_mentioned and not text and not image_url:
+            text = '[Mentioned you without additional text. Refer to the recent group conversation.]'
+
         if not text and not image_url and not quoted_context:
             _logger.info("WhatsApp message dropped (no usable content): sender=%s", sender)
             return
@@ -1101,6 +1230,9 @@ class WhatsAppChannel(BaseChannel):
         # Keep group slash commands raw so the runtime can detect them before
         # adding the sender context that normal group messages require.
         group_command = is_group and parse_command(text)
+        # Commands like /clear must still be explicitly directed at this bot.
+        if group_command and not addressed_to_bot:
+            return
 
         # Prepend group/sender context (groups) or reply context (DMs).
         final_text = text
@@ -1132,20 +1264,28 @@ class WhatsAppChannel(BaseChannel):
         if image_bytes:
             attachment_info = self._save_image_attachment(
                 session_id, sender, image_bytes,
-                image_data.get('mimetype') or 'image/jpeg', agent_id=agent_id)
+                image_data.get('mimetype') or 'image/jpeg', agent_id=agent_id, caption=caption)
         elif audio_bytes:
             attachment_info = self._save_audio_attachment(
-                session_id, sender, audio_bytes, audio_mime or 'audio/ogg',
-                agent_id=agent_id)
+                session_id, sender, audio_bytes, audio_data.get('mimetype') or 'audio/ogg',
+                agent_id=agent_id, caption=caption)
         elif video_bytes:
+            video_mime = video_data.get('mimetype') or 'video/mp4'
             attachment_info = self._save_document_attachment(
                 session_id, sender, video_bytes, video_mime,
                 f"video{mimetypes.guess_extension(video_mime.split(';')[0].strip()) or '.mp4'}",
-                agent_id=agent_id, file_type='video')
+                agent_id=agent_id, caption=caption, file_type='video')
         elif document:
             attachment_info = self._save_document_attachment(
                 session_id, sender, document['bytes'], document['mime_type'],
-                document['filename'], agent_id=agent_id)
+                document['filename'], agent_id=agent_id, caption=caption)
+
+        # Release raw media before agent execution, which can outlive the
+        # HTTP callback by minutes. Only metadata and the vision input remain.
+        for key in ('image', 'audio', 'video', 'document'):
+            payload.pop(key, None)
+        del image_data, audio_data, video_data, document_data
+        del image_bytes, audio_bytes, video_bytes, document
 
         # Append the standard marker only after persistence succeeds. This keeps
         # paths and attachment IDs truthful and makes captionless PDFs usable.
@@ -1158,18 +1298,30 @@ class WhatsAppChannel(BaseChannel):
             else:
                 final_text = f"{final_text}\n{marker}" if final_text else marker
 
-        if not db.is_session_bot_enabled(session_id, agent_id=agent_id):
-            _logger.info("WhatsApp message stored only — bot disabled for session %s (sender=%s)",
-                         session_id, sender)
+        start_turn = db.is_session_bot_enabled(session_id, agent_id=agent_id)
+        buffer_group = (accept_group_messages and not group_command
+                        and agent and (agent.get('message_buffer_seconds') or 0) > 0)
+        if start_turn and is_group and not addressed_to_bot:
+            if not agent or not agent.get('enabled'):
+                start_turn = False
+            elif not buffer_group:
+                start_turn = not other_mentioned and self._group_reply_allowed(
+                    db, agent, session_user_id, session_id, [final_text])
+
+        if not start_turn:
+            _logger.info("WhatsApp message stored without a turn for session %s", session_id)
             stored = final_text or text or '[Attachment]'
+            stored_meta = {'whatsapp_group_passive': True} if is_group else None
+            if other_mentioned:
+                stored_meta['whatsapp_group_other'] = True
             message_id = db.add_chat_message(
-                session_id, 'user', stored, agent_id=agent_id,
+                session_id, 'user', stored, agent_id=agent_id, metadata=stored_meta,
             )
             message_id = message_id if type(message_id) in (int, str) else None
             from models.chatlog import chatlog_manager
             chatlog_manager.get(agent_id, session_id).append({
                 'type': 'user', 'session_id': session_id, 'content': stored,
-                'sender_id': session_user_id, 'message_id': message_id,
+                'sender_id': session_user_id, 'message_id': message_id, 'metadata': stored_meta,
             })
             from backend.event_stream import event_stream
             event_stream.emit('message_received', {
@@ -1180,13 +1332,21 @@ class WhatsAppChannel(BaseChannel):
             return
 
         _logger.info("WhatsApp message received from %s (channel %s)", sender, self.channel_id)
-        inbound_metadata = {"channel_message_id": str(payload.get("message_id") or "")}
+        inbound_metadata = {"channel_message_id": str(payload.get("message_id") or ""),
+                            "is_reply": bool(quoted_message or quoted_text or quoted_is_bot or quoted_sender)}
         if attachment_info:
             inbound_metadata["attachment_info"] = attachment_info
+        options = {}
+        if is_group and not group_command and (addressed_to_bot or buffer_group):
+            inbound_metadata['whatsapp_group_direct'] = bool(addressed_to_bot)
+        if other_mentioned:
+            inbound_metadata['whatsapp_group_other'] = True
+        if buffer_group:
+            inbound_metadata['whatsapp_group_passive'] = not addressed_to_bot
+            options['buffer_gate'] = self._allow_buffered_group
         result = agent_runtime.handle_message(
             agent_id, session_user_id, final_text, self.channel_id,
-            image_url=image_url,
-            metadata=inbound_metadata,
+            image_url=image_url, metadata=inbound_metadata, **options,
         )
         if result.get('buffered'):
             _logger.info("WhatsApp message buffered for %s (session %s)", sender, session_id)
@@ -1216,179 +1376,44 @@ class WhatsAppChannel(BaseChannel):
 
     def _save_image_attachment(self, session_id: str, external_user_id: str,
                                image_bytes: bytes, mime_type: str,
-                               agent_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """Persist an incoming image to disk and return attachment_info.
-
-        Mirrors Telegram's _ingest_photo(): honors the agent attachment config
-        (enabled + max size) and records the file via db.save_attachment().
-        Returns None when persistence is disabled, over-limit, or fails.
-        """
-        from models.db import db
-        agent_id = agent_id or self.agent_id
-        try:
-            cfg = db.get_agent_attachment_config(agent_id)
-            if not cfg.get('enabled'):
-                return None
-            max_bytes = cfg.get('max_size_mb', 10) * 1024 * 1024
-            if len(image_bytes) > max_bytes:
-                _logger.info(
-                    "Skipping WhatsApp image attachment for agent %s: "
-                    "size %s exceeds %s bytes",
-                    agent_id, len(image_bytes), max_bytes)
-                return None
-            ext = {
-                'image/jpeg': '.jpg', 'image/png': '.png',
-                'image/webp': '.webp', 'image/gif': '.gif',
-            }.get(mime_type, '.jpg')
-            target_dir = os.path.join('data', 'attachments', agent_id, session_id)
-            file_path = unique_attachment_path(target_dir, f"whatsapp{ext}")
-            filename = os.path.basename(file_path)
-            with open(file_path, 'wb') as f:
-                f.write(image_bytes)
-            attachment_id = db.save_attachment(
-                agent_id=agent_id,
-                session_id=session_id,
-                filename=filename,
-                file_path=file_path,
-                external_user_id=external_user_id,
-                channel_id=self.channel_id,
-                channel_type='whatsapp',
-                original_filename=filename,
-                mime_type=mime_type,
-                file_type='photo',
-                size_bytes=len(image_bytes),
-            )
-            _logger.info("WhatsApp image saved as attachment %s (%d bytes): %s",
-                         attachment_id, len(image_bytes), file_path)
-            return {
-                'attachment_id': attachment_id,
-                'filename': filename,
-                'original_filename': filename,
-                'mime_type': mime_type,
-                'size_bytes': len(image_bytes),
-                'is_image': True,
-                'file_path': file_path,
-            }
-        except Exception as e:
-            _logger.error("Failed to persist WhatsApp image attachment: %s", e, exc_info=True)
-            return None
+                               agent_id: Optional[str] = None, caption: str = '') -> Optional[Dict[str, Any]]:
+        ext = {
+            'image/jpeg': '.jpg', 'image/png': '.png',
+            'image/webp': '.webp', 'image/gif': '.gif',
+        }.get(mime_type, '.jpg')
+        return self._save_document_attachment(
+            session_id, external_user_id, image_bytes, mime_type, f"whatsapp{ext}",
+            agent_id=agent_id, caption=caption, file_type='photo')
 
     def _save_audio_attachment(self, session_id: str, external_user_id: str,
                                audio_bytes: bytes, mime_type: str,
-                               agent_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """Persist an incoming voice/audio message to disk and return attachment_info.
-
-        Mirrors _save_image_attachment(): honors the agent attachment config
-        (enabled + max size) and records the file via db.save_attachment().
-        The agent listens to the file via the transcribe_audio tool.
-        Returns None when persistence is disabled, over-limit, or fails.
-        """
-        from models.db import db
-        agent_id = agent_id or self.agent_id
-        try:
-            cfg = db.get_agent_attachment_config(agent_id)
-            if not cfg.get('enabled'):
-                return None
-            max_bytes = cfg.get('max_size_mb', 10) * 1024 * 1024
-            if len(audio_bytes) > max_bytes:
-                _logger.info(
-                    "Skipping WhatsApp audio attachment for agent %s: "
-                    "size %s exceeds %s bytes",
-                    agent_id, len(audio_bytes), max_bytes)
-                return None
-            ext = {
-                'audio/ogg': '.ogg', 'audio/ogg; codecs=opus': '.ogg',
-                'audio/mpeg': '.mp3', 'audio/mp4': '.m4a',
-                'audio/wav': '.wav', 'audio/webm': '.webm',
-            }.get(mime_type, '.ogg')
-            target_dir = os.path.join('data', 'attachments', agent_id, session_id)
-            file_path = unique_attachment_path(target_dir, f"whatsapp_voice{ext}")
-            filename = os.path.basename(file_path)
-            with open(file_path, 'wb') as f:
-                f.write(audio_bytes)
-            attachment_id = db.save_attachment(
-                agent_id=agent_id,
-                session_id=session_id,
-                filename=filename,
-                file_path=file_path,
-                external_user_id=external_user_id,
-                channel_id=self.channel_id,
-                channel_type='whatsapp',
-                original_filename=filename,
-                mime_type=mime_type,
-                file_type='voice',
-                size_bytes=len(audio_bytes),
-            )
-            _logger.info("WhatsApp audio saved as attachment %s (%d bytes): %s",
-                         attachment_id, len(audio_bytes), file_path)
-            return {
-                'attachment_id': attachment_id,
-                'filename': filename,
-                'original_filename': filename,
-                'mime_type': mime_type,
-                'size_bytes': len(audio_bytes),
-                'file_path': file_path,
-            }
-        except Exception as e:
-            _logger.error("Failed to persist WhatsApp audio attachment: %s", e, exc_info=True)
-            return None
+                               agent_id: Optional[str] = None, caption: str = '') -> Optional[Dict[str, Any]]:
+        ext = {
+            'audio/ogg': '.ogg', 'audio/ogg; codecs=opus': '.ogg',
+            'audio/mpeg': '.mp3', 'audio/mp4': '.m4a',
+            'audio/wav': '.wav', 'audio/webm': '.webm',
+        }.get(mime_type, '.ogg')
+        return self._save_document_attachment(
+            session_id, external_user_id, audio_bytes, mime_type, f"whatsapp_voice{ext}",
+            agent_id=agent_id, caption=caption, file_type='voice')
 
     def _save_document_attachment(self, session_id: str, external_user_id: str,
                                   document_bytes: bytes, mime_type: str,
                                   original_filename: str,
                                   agent_id: Optional[str] = None,
-                                  file_type: str = 'document') -> Optional[Dict[str, Any]]:
-        """Persist a validated inbound WhatsApp document as an Evonic attachment."""
+                                  file_type: str = 'document', caption: str = '') -> Optional[Dict[str, Any]]:
+        """Use the same atomic quota check as Telegram and Discord."""
         from models.db import db
         agent_id = agent_id or self.agent_id
+        kind = {'photo': 'image', 'voice': 'audio'}.get(file_type, file_type)
         try:
-            cfg = db.get_agent_attachment_config(agent_id)
-            if not cfg.get('enabled'):
-                _logger.info("Skipping WhatsApp document for agent %s: attachments disabled",
-                             agent_id)
-                return None
-            max_bytes = cfg.get('max_size_mb', 10) * 1024 * 1024
-            if len(document_bytes) > max_bytes:
-                _logger.info(
-                    "Skipping WhatsApp document for agent %s: size %s exceeds %s bytes",
-                    agent_id, len(document_bytes), max_bytes)
-                return None
-
-            safe_name = _sanitize_attachment_filename(original_filename)
-            target_dir = os.path.join('data', 'attachments', agent_id, session_id)
-            file_path = unique_attachment_path(target_dir, safe_name)
-            filename = os.path.basename(file_path)
-            with open(file_path, 'wb') as handle:
-                handle.write(document_bytes)
-            attachment_id = db.save_attachment(
-                agent_id=agent_id,
-                session_id=session_id,
-                filename=filename,
-                file_path=file_path,
-                external_user_id=external_user_id,
-                channel_id=self.channel_id,
-                channel_type='whatsapp',
-                original_filename=safe_name,
-                mime_type=mime_type,
-                file_type=file_type,
-                size_bytes=len(document_bytes),
-            )
-            _logger.info("WhatsApp document saved as attachment %s (%d bytes): %s",
-                         attachment_id, len(document_bytes), file_path)
-            return {
-                'attachment_id': attachment_id,
-                'filename': filename,
-                'original_filename': safe_name,
-                'mime_type': mime_type,
-                'size_bytes': len(document_bytes),
-                # A document sent as a file may still be an image; the web chat
-                # keys its preview off this flag.
-                'is_image': mime_type.startswith('image/'),
-                'file_path': file_path,
-            }
-        except Exception as exc:
-            _logger.error("Failed to persist WhatsApp document attachment: %s",
-                          exc, exc_info=True)
+            return save_attachment(
+                db, data=document_bytes, agent_id=agent_id, session_id=session_id,
+                user_id=external_user_id, channel_id=self.channel_id, channel_type='whatsapp',
+                kind=kind, file_type=file_type, mime_type=mime_type,
+                name=_sanitize_attachment_filename(original_filename), description=caption or None)
+        except Exception:
+            _logger.exception("Failed to persist WhatsApp attachment for %s", agent_id)
             return None
 
     def _clear_typing(self, external_user_id: str):

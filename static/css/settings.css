@@ -760,7 +760,7 @@ html.dark .test-tips-success li {
     .settings-nav {
         position: sticky;
         top: 57px; /* under the 56px sticky header + border */
-        z-index: 40;
+        z-index: 45;
         flex-direction: row;
         align-items: center;
         gap: 6px;
@@ -939,7 +939,7 @@ html:not(.dark) .settings-pane thead th { background: #eef1f6; }
 .settings-console { max-width: none; }
 .settings-console-header { flex-direction: row; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .75rem 1.5rem; }
 .settings-console-title { display: flex; flex-direction: column; gap: .25rem; min-width: 0; }
-.settings-console-header .settings-search { position: relative; flex: 1 1 22rem; max-width: 36rem; margin: 0; }
+.settings-console-header .settings-search { position: relative; z-index: 47; flex: 1 1 22rem; max-width: 36rem; margin: 0; }
 .settings-console-header .settings-search input { height: 2.75rem; padding: 0 2.75rem 0 2.5rem; border-radius: 9999px; font-size: .9rem; }
 .settings-console-header .settings-search > svg { left: 1rem; width: 1rem; height: 1rem; }
 .settings-console-header .settings-search .ev-kbd-field { z-index: 2; right: 1rem; }
@@ -1100,6 +1100,9 @@ html.dark mark, html.dark .search-mark { background: rgb(250 204 21 / .28); box-
 .sc-input { width: 100%; height: 2.5rem; min-height: 2.5rem; padding: 0 .875rem; font-size: .875rem; line-height: 1.25rem; color: var(--text-primary); background: var(--st-field-bg); border: 1px solid var(--st-field-line); border-radius: .625rem; }
 .sc-input::placeholder { color: var(--text-muted); }
 .sc-input:focus { outline: none; border-color: #818cf8; box-shadow: 0 0 0 3px rgb(99 102 241 / .16); background: var(--bg-card); }
+#sc-agent-dialog { width: min(28rem, calc(100vw - 2rem)); margin: auto; }
+#sc-agent-dialog::backdrop { background: rgb(15 23 42 / .5); }
+#sc-agent-options { max-height: 40vh; }
 .sc-routes-search { position: relative; width: 100%; max-width: 28rem; margin-bottom: .75rem; }
 .sc-routes-search .sc-input { padding-left: 2.5rem; }
 .sc-routes-search-ico { position: absolute; left: .875rem; top: 50%; width: 16px; height: 16px; transform: translateY(-50%); color: var(--text-muted); pointer-events: none; }
@@ -1119,7 +1122,9 @@ html.dark mark, html.dark .search-mark { background: rgb(250 204 21 / .28); box-
     display: inline-flex; align-items: center; justify-content: center; height: 2rem; padding: 0 .75rem; font-size: .8125rem; font-weight: 500; line-height: 1; border-radius: .5rem;
 }
 #section-shared_channel #sc-routes-list button { border: 1px solid transparent; color: var(--text-secondary); }
-#section-shared_channel #sc-routes-list button:hover { color: #ef4444; border-color: rgb(239 68 68 / .35); background: rgb(239 68 68 / .08); }
+#section-shared_channel #sc-routes-list .sc-route-agent { max-width: 100%; padding: 0; border: 0; background: transparent; cursor: pointer; }
+#section-shared_channel #sc-routes-list button:hover { color: #ef4444; }
+#section-shared_channel #sc-routes-list .sc-route-remove:hover { border-color: rgb(239 68 68 / .35); background: rgb(239 68 68 / .08); }
 #section-shared_channel #sc-routes-list td, #section-shared_channel #sc-routes-table-wrap th { padding-top: .875rem; padding-bottom: .875rem; font-size: .8125rem; }
 #section-shared_channel #sc-routes-table-wrap th { font-size: .6875rem; }
 
@@ -1286,10 +1291,12 @@ html.dark .us-callout-warn { color: #fcd34d; background: rgb(245 158 11 / .12); 
 .mcd-pill { display: inline-flex; align-items: center; gap: .4rem; font-size: .75rem; font-weight: 600; padding: .15rem .6rem; border-radius: 9999px; }
 .mcd-pill.ok { background: rgb(16 185 129 / .14); color: #0f9d6b; }
 .mcd-pill.warn { background: rgb(245 158 11 / .16); color: #b97809; }
+.mcd-pill.checking { background: rgb(148 163 184 / .16); color: var(--text-muted); }
 html.dark .mcd-pill.ok { color: #4fd49a; }
 html.dark .mcd-pill.warn { color: #f2b84b; }
 .mcd-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--st-ok); flex: none; }
-.mcd-pill.warn .mcd-dot { background: currentColor; }
+.mcd-pill.warn .mcd-dot, .mcd-pill.checking .mcd-dot { background: currentColor; }
+.mcd-pill.checking .mcd-dot { animation: mcd-pulse 1s ease-in-out infinite; }
 .mcd-dot.off { background: var(--text-muted); opacity: .6; }
 .mcd-btn { display: inline-flex; align-items: center; gap: .35rem; font: inherit; font-size: .8rem; font-weight: 600; padding: .4rem .8rem; border-radius: .6rem; border: 1px solid var(--st-field-line); background: var(--st-surface); color: var(--text-primary); cursor: pointer; transition: border-color .15s; }
 .mcd-btn:hover { border-color: var(--st-accent); }
@@ -1353,8 +1360,45 @@ html.dark .mcd-chip.think { color: #f2b84b; }
 .mcd-pingres svg { width: 12px; height: 12px; flex: none; }
 .mcd-pingres.ok { color: #0f9d6b; }
 html.dark .mcd-pingres.ok { color: #4fd49a; }
-.mcd-pingres.bad { color: var(--st-err); }
+.mcd-pingres.bad { color: var(--st-err); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+#model-error-modal > div { max-height: 90vh; overflow-y: auto; overflow-wrap: anywhere; }
+#model-error-detail { max-height: 55vh; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .mcd-pingres.busy { color: var(--text-muted); font-weight: 500; }
+
+/* Skeleton loading for /system#models & Fetch Models modal */
+@keyframes mcd-shimmer {
+    0% { background-position: 200% 0; }
+    100% { background-position: -200% 0; }
+}
+.mcd-skel {
+    display: block;
+    border-radius: .5rem;
+    background: linear-gradient(90deg, rgb(148 163 184 / .12) 25%, rgb(148 163 184 / .24) 50%, rgb(148 163 184 / .12) 75%);
+    background-size: 200% 100%;
+    animation: mcd-shimmer 1.35s ease-in-out infinite;
+}
+html.dark .mcd-skel {
+    background: linear-gradient(90deg, rgb(148 163 184 / .09) 25%, rgb(148 163 184 / .20) 50%, rgb(148 163 184 / .09) 75%);
+    background-size: 200% 100%;
+}
+.mcd-skel-card {
+    display: flex;
+    flex-direction: column;
+    gap: .75rem;
+    padding: .875rem .875rem .75rem;
+    border: 1px solid var(--st-line);
+    border-radius: 1rem;
+    background: var(--st-surface);
+    pointer-events: none;
+}
+.mcd-skel-head { display: flex; align-items: center; gap: .75rem; }
+.mcd-skel-lines { flex: 1; display: flex; flex-direction: column; gap: .4rem; min-width: 0; }
+.mcd-skel-chips { display: flex; gap: .375rem; flex-wrap: wrap; }
+.mcd-skel-foot { display: flex; align-items: center; justify-content: space-between; padding-top: .625rem; border-top: 1px dashed var(--st-line); }
+.mcd-skel-row { display: flex; align-items: center; gap: .75rem; padding: .625rem .75rem; border-radius: .625rem; }
+@media (prefers-reduced-motion: reduce) {
+    .mcd-skel, .mcd-pill.checking .mcd-dot { animation: none; }
+}
 
 /* ============================================================
    General > Models & Routing: text above its control, every select the same width,

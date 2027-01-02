@@ -1420,6 +1420,18 @@ function buildToolResultDetail(ev) {
     }
     // recall — show full memory contents for all modes (fts, think, graph)
     if (ev.tool === 'recall' && typeof ev.result === 'object' && ev.result !== null) {
+        if (Array.isArray(ev.result.frequent_dirs)) {
+            const { frequent_dirs, suggested_dirs, hint } = ev.result;
+            const suggestions = !frequent_dirs.length && Array.isArray(suggested_dirs);
+            const rows = suggestions ? suggested_dirs : frequent_dirs;
+            const lines = hint ? [String(hint)] : [];
+            if (suggestions) lines.push('Suggested directories');
+            for (const row of rows) {
+                if (!row || typeof row.path !== 'string') continue;
+                lines.push(row.path + (Number.isFinite(row.hits) ? '  ×' + row.hits : ''));
+            }
+            return $('<pre class="text-xs whitespace-pre-wrap break-all max-h-[300px] overflow-auto p-2 rounded bg-purple-50 text-purple-800 dark:bg-gray-900 dark:text-purple-200">').text(lines.join('\n'));
+        }
         if ('memories' in ev.result) return _renderRecallResult(ev.result);
         if ('facts' in ev.result)    return _renderRecallThinkResult(ev.result);
         if ('edges' in ev.result)    return _renderRecallGraphResult(ev.result);
@@ -2163,14 +2175,22 @@ function buildMessageBubble(role, content, opts = {}, cfg = {}) {
             'background': 'transparent'
         });
         $bubble.find('em').css('color', '#6b8e6b');
-        // A failed command (the server only prints a non-zero exit code) offers
-        // a hand-off: the page quotes it into the composer for the user to send.
-        const $exit = $bubble.find('em').filter((_, el) => /^\(exit code -?\d+\)$/.test(el.textContent)).last();
-        if ($exit.length && typeof cfg.onAskAgent === 'function') {
-            $exit.after(' ', $('<button type="button">').text('ask agent to check')
-                .attr('title', 'Quote this command and its output in the message box')
-                .css({ 'margin-left': '0.5rem', 'font-size': '0.75rem', 'color': '#4fb34f', 'text-decoration': 'underline', 'cursor': 'pointer' })
-                .on('click', () => cfg.onAskAgent(content)));
+        // A !command result offers a hand-off: the page quotes the command and its
+        // output into the composer for the user to send. Every command gets the
+        // link, not only a failed one — the server prints "(exit code N)" solely
+        // on failure, so a successful run puts the link in a footer instead.
+        if (typeof cfg.onAskAgent === 'function') {
+            const $exit = $bubble.find('em').filter((_, el) => /^\(exit code -?\d+\)$/.test(el.textContent)).last();
+            const failed = $exit.length > 0;
+            if (failed || /^\$ /m.test(content || '')) {
+                const $link = $('<button type="button">')
+                    .text(failed ? 'ask agent to check' : 'ask agent about this')
+                    .attr('title', 'Quote this command and its output in the message box')
+                    .css({ 'margin-left': '0.5rem', 'font-size': '0.75rem', 'color': '#4fb34f', 'text-decoration': 'underline', 'cursor': 'pointer' })
+                    .on('click', () => cfg.onAskAgent(content));
+                if (failed) $exit.after(' ', $link);
+                else $bubble.append($('<div>').css({ 'margin-top': '0.5rem', 'text-align': 'right' }).append($link));
+            }
         }
         $bubble.find('img').each(function() {
             const $img = $(this);
@@ -3537,9 +3557,10 @@ class Turn {
             : 'bg-orange-50/80 border-orange-300 dark:bg-orange-950/40 dark:border-orange-800';
         const description = (data.approval_info && data.approval_info.description) || 'This action requires careful consideration.';
         const reasons = (data.reasons || []);
-        const toolArgs = data.tool_args || {};
-        const codeSnippet = toolArgs.script || toolArgs.code || null;
-        const codeLang = toolArgs.script !== undefined ? 'bash' : 'python';
+        const toolName = data.tool || data.tool_name || '';
+        const args = data.args || data.tool_args || {};
+        const codeSnippet = args.script || (toolName === 'bash' && args.command) || args.code || null;
+        const codeLang = toolName === 'bash' || args.script ? 'bash' : 'python';
 
         const $card = $('<div class="approval-card timeline-entry rounded-lg mb-2">').addClass(riskBgClass).addClass('border').attr('data-approval-id', data.approval_id);
 
@@ -3547,7 +3568,7 @@ class Turn {
         const $summaryIcon = $('<span class="approval-summary-icon text-xs font-bold">');
         const $summaryTool = $('<span class="text-xs text-gray-600 dark:text-gray-300">').append(
             $('<span class="font-semibold">').text('Tool: '),
-            $('<code class="bg-white/60 dark:bg-gray-700/60 px-1 rounded">').text(data.tool || '')
+            $('<code class="bg-white/60 dark:bg-gray-700/60 px-1 rounded">').text(toolName)
         );
         const $summaryChevron = $('<span class="ml-auto text-[10px] text-gray-400 flex items-center gap-1">').html('details <svg class="approval-chevron inline w-3 h-3 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/></svg>');
         $summary.append($summaryIcon, $summaryTool, $summaryChevron);
@@ -3560,7 +3581,7 @@ class Turn {
             ),
             $('<div class="text-xs text-gray-700 dark:text-gray-200 mb-1">').append(
                 $('<span class="font-semibold">').text('Tool: '),
-                $('<code class="bg-white/60 dark:bg-gray-700/60 px-1 rounded">').text(data.tool || '')
+                $('<code class="bg-white/60 dark:bg-gray-700/60 px-1 rounded">').text(toolName)
             ),
             $('<div class="text-xs text-gray-600 dark:text-gray-300 mb-2">').text(description)
         );
@@ -3603,6 +3624,9 @@ class Turn {
         $actions.append($approveBtn, $rejectBtn);
 
         const $statusEl = $('<div class="approval-status text-xs font-semibold mt-1 hidden">');
+        if (window.evTrustOption && data.approval_info && data.approval_info.trust_candidate) {
+            $details.append(window.evTrustOption(data.approval_info, $approveBtn[0]));
+        }
         $details.append($actions, $statusEl);
         $card.append($summary, $details);
 
@@ -3635,7 +3659,8 @@ class Turn {
             const res = await fetch(`/api/agents/${encodeURIComponent(this._agentId)}/chat/approve`, {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({approval_id: approvalId, decision}),
+                body: JSON.stringify({approval_id: approvalId, decision,
+                    trust_destination: decision === 'approve' && $card.find('.ev-trust-checkbox:checked').length > 0}),
             });
             if (res.ok) {
                 this._markApprovalResolved($card, decision, false, 'user:web');
@@ -3658,6 +3683,7 @@ class Turn {
     }
 
     _markApprovalResolved($card, decision, timedOut, decidedBy) {
+        $card.find('.ev-trust-checkbox').closest('label').remove();
         $card.find('.approval-actions').addClass('hidden');
         const actor = decidedBy || (timedOut ? 'timeout' : 'user:web');
         const badge = describeBadge(null, { decision: decision, decided_by: actor });

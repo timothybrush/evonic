@@ -702,6 +702,18 @@ export function buildToolResultDetail(ev) {
     }
     // recall — show full memory contents for all modes (fts, think, graph)
     if (ev.tool === 'recall' && typeof ev.result === 'object' && ev.result !== null) {
+        if (Array.isArray(ev.result.frequent_dirs)) {
+            const { frequent_dirs, suggested_dirs, hint } = ev.result;
+            const suggestions = !frequent_dirs.length && Array.isArray(suggested_dirs);
+            const rows = suggestions ? suggested_dirs : frequent_dirs;
+            const lines = hint ? [String(hint)] : [];
+            if (suggestions) lines.push('Suggested directories');
+            for (const row of rows) {
+                if (!row || typeof row.path !== 'string') continue;
+                lines.push(row.path + (Number.isFinite(row.hits) ? '  ×' + row.hits : ''));
+            }
+            return $('<pre class="text-xs whitespace-pre-wrap break-all max-h-[300px] overflow-auto p-2 rounded bg-purple-50 text-purple-800 dark:bg-gray-900 dark:text-purple-200">').text(lines.join('\n'));
+        }
         if ('memories' in ev.result) return _renderRecallResult(ev.result);
         if ('facts' in ev.result)    return _renderRecallThinkResult(ev.result);
         if ('edges' in ev.result)    return _renderRecallGraphResult(ev.result);
@@ -1455,14 +1467,22 @@ export function buildMessageBubble(role, content, opts = {}, cfg = {}) {
             'background': 'transparent'
         });
         $bubble.find('em').css('color', '#6b8e6b');
-        // A failed command (the server only prints a non-zero exit code) offers
-        // a hand-off: the page quotes it into the composer for the user to send.
-        const $exit = $bubble.find('em').filter((_, el) => /^\(exit code -?\d+\)$/.test(el.textContent)).last();
-        if ($exit.length && typeof cfg.onAskAgent === 'function') {
-            $exit.after(' ', $('<button type="button">').text('ask agent to check')
-                .attr('title', 'Quote this command and its output in the message box')
-                .css({ 'margin-left': '0.5rem', 'font-size': '0.75rem', 'color': '#4fb34f', 'text-decoration': 'underline', 'cursor': 'pointer' })
-                .on('click', () => cfg.onAskAgent(content)));
+        // A !command result offers a hand-off: the page quotes the command and its
+        // output into the composer for the user to send. Every command gets the
+        // link, not only a failed one — the server prints "(exit code N)" solely
+        // on failure, so a successful run puts the link in a footer instead.
+        if (typeof cfg.onAskAgent === 'function') {
+            const $exit = $bubble.find('em').filter((_, el) => /^\(exit code -?\d+\)$/.test(el.textContent)).last();
+            const failed = $exit.length > 0;
+            if (failed || /^\$ /m.test(content || '')) {
+                const $link = $('<button type="button">')
+                    .text(failed ? 'ask agent to check' : 'ask agent about this')
+                    .attr('title', 'Quote this command and its output in the message box')
+                    .css({ 'margin-left': '0.5rem', 'font-size': '0.75rem', 'color': '#4fb34f', 'text-decoration': 'underline', 'cursor': 'pointer' })
+                    .on('click', () => cfg.onAskAgent(content));
+                if (failed) $exit.after(' ', $link);
+                else $bubble.append($('<div>').css({ 'margin-top': '0.5rem', 'text-align': 'right' }).append($link));
+            }
         }
         $bubble.find('img').each(function() {
             const $img = $(this);

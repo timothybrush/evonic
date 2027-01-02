@@ -346,3 +346,13 @@ agent_templates/*
 # Skill binaries (downloaded at runtime, per-install)
 # -------------------------------
 skills/*/bin/
+
+# Local inference reports, benchmarks and their opt-in checks
+/benchmarks/result_pages/deepseek_synthetic.jsonl
+/docs/inference-audit.md
+/docs/inference-benchmark-tool-exposure.md
+/docs/inference-benchmark-tool-results.md
+/docs/inference-benchmark-turn-prefix.md
+/scripts/audit_inference.py
+/scripts/benchmark_result_pages.py
+/scripts/check_inference_benchmarks.py

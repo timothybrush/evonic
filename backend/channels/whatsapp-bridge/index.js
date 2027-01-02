@@ -5,13 +5,16 @@ const pino = require('pino');
 const QRCode = require('qrcode');
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const { attachmentTransportReady, submitAttachment } = require('./attachment-message');
-const { downloadInboundDocument, extractInboundText } = require('./inbound-document');
-const { downloadInboundMedia } = require('./inbound-media');
+const { extractInboundText } = require('./inbound-document');
+const { deliverInbound } = require('./inbound-delivery');
 const { extractInboundLocation } = require('./inbound-location');
 const { extractQuotedMessage, unwrapMessage } = require('./quoted-message');
-const { normalizeRecipientJid } = require('./jid');
+const { GroupDirectory } = require('./group-directory');
+const { normalizeRecipientJid, groupMentions } = require('./jid');
 const { OutboundLifecycle } = require('./outbound-lifecycle');
+const { SessionRecoveryPolicy, resetAuthState } = require('./session-recovery');
 
 const PORT = parseInt(process.env.PORT || '3001', 10);
 const CALLBACK_URL = process.env.CALLBACK_URL || '';
@@ -98,6 +101,22 @@ function pidIsAlive(pid) {
     try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }
 
+// A live PID is not proof that a bridge holds the lock: PIDs get reused, and
+// kill(pid, 0) also succeeds with EPERM for a process owned by another user.
+// Ask what the PID actually is; null means we could not find out.
+function ownerProcessCommand(pid) {
+    try {
+        const raw = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ').trim();
+        if (raw) return raw;
+    } catch (_) {}
+    try {
+        const out = execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).trim();
+        return out || null;
+    } catch (_) {
+        return null;
+    }
+}
+
 function acquireOwner() {
     fs.mkdirSync(path.dirname(AUTH_DIR), { recursive: true });
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -111,7 +130,17 @@ function acquireOwner() {
             let ownerPid = NaN;
             try { ownerPid = parseInt(fs.readFileSync(path.join(OWNER_DIR, 'pid'), 'utf8'), 10); } catch (_) {}
             if (pidIsAlive(ownerPid)) {
-                throw new Error(`auth directory is already owned by bridge PID ${ownerPid}`);
+                // Refuse only when the owner really is a bridge (or we cannot tell);
+                // a lock left by a dead bridge whose PID was reused is stale.
+                const ownerCmd = ownerProcessCommand(ownerPid);
+                const ownerIsBridge = ownerCmd !== null
+                    && ownerCmd.includes('whatsapp-bridge') && ownerCmd.includes('index.js');
+                if (ownerCmd === null || ownerIsBridge) {
+                    throw new Error(`auth directory is already owned by bridge PID ${ownerPid}`);
+                }
+                console.warn(
+                    '[whatsapp-bridge] Reclaiming stale auth-directory lock: PID %d is alive but is not a whatsapp-bridge (%s)',
+                    ownerPid, ownerCmd);
             }
             fs.rmSync(OWNER_DIR, { recursive: true, force: true });
         }
@@ -166,9 +195,13 @@ async function diagnoseReachoutTimelock() {
 let reconnectAttempts = 0;
 let restartScheduled = false;
 let reconnectTimer = null;
-// Set when WhatsApp reports connectionReplaced (440). A 401 arriving right after
-// a replace is conflict fallout — NOT a genuine logout — so we must not wipe on it.
-let sawReplaced = false;
+// Decides whether a 401 is conflict fallout or a genuine, unrecoverable logout.
+// See session-recovery.js for the exact policy.
+const sessionRecovery = new SessionRecoveryPolicy();
+// Bumped whenever stored credentials are discarded. Credential writes captured
+// under an older generation are dropped so a late `creds.update` from the dead
+// socket cannot recreate the rejected session.
+let authGeneration = 0;
 const BASE_RECONNECT_MS = 3000;
 const MAX_RECONNECT_MS = 60000;
 
@@ -227,25 +260,6 @@ async function resolveWaVersion(baileys) {
     throw new Error('failed to resolve a WhatsApp Web client version');
 }
 
-// Group/sender context caches (in-memory; repopulate after restart)
-const groupMetaCache = new Map(); // groupJid -> { subject, ts }
-const GROUP_META_TTL_MS = 60 * 60 * 1000;
-const pushNameCache = new Map(); // senderDigits -> pushName
-
-async function getGroupSubject(jid) {
-    const cached = groupMetaCache.get(jid);
-    if (cached && Date.now() - cached.ts < GROUP_META_TTL_MS) return cached.subject;
-    try {
-        const meta = await sock.groupMetadata(jid);
-        const subject = meta?.subject || null;
-        groupMetaCache.set(jid, { subject, ts: Date.now() });
-        return subject;
-    } catch (e) {
-        console.error('[whatsapp-bridge] Failed to fetch group metadata for %s: %s', jid, e.message);
-        return cached ? cached.subject : null;
-    }
-}
-
 function pushStatus() {
     if (!CALLBACK_URL || isShuttingDown) return;
     if (connectionStatus === lastPushedStatus) return;
@@ -270,6 +284,38 @@ function scheduleRestart() {
         restartScheduled = false;
         startBaileys().catch((e) => console.error('[whatsapp-bridge] Baileys restart error:', e));
     }, delay);
+}
+
+// A 401 cannot be repaired by reconnecting: WhatsApp has already discarded the
+// linked-device session. Keep retrying and the socket never reaches the QR
+// handshake, which is why the operator UI stays on "Preparing QR code...".
+// Clearing the local session makes the next socket unpaired, so Baileys emits a
+// QR that can actually be scanned.
+function discardRejectedSession(decision) {
+    console.error(
+        '[whatsapp-bridge] WhatsApp rejected the stored session %d time(s) in a row (%s); '
+        + 'clearing credentials so a new QR code can be issued',
+        decision.authFailures, decision.reason);
+    return resetAuthState(AUTH_DIR)
+        .then(() => {
+            if (isShuttingDown) return;
+            console.log('[whatsapp-bridge] Rejected credentials cleared — a new QR code will be issued');
+            currentQR = null;
+            // The linked account is gone; drop its identity until the next scan.
+            botId = '';
+            botLid = '';
+            reconnectAttempts = 0;
+            backoffFloorMs = 0;
+            pushStatus();
+            scheduleRestart();
+        })
+        .catch((e) => {
+            if (isShuttingDown) return;
+            console.error('[whatsapp-bridge] Failed to clear rejected credentials: %s', e.message);
+            currentQR = null;
+            pushStatus();
+            scheduleRestart();
+        });
 }
 
 async function startBaileys() {
@@ -299,7 +345,11 @@ async function startBaileys() {
     }
 
     const { state } = await useMultiFileAuthState(AUTH_DIR);
+    const generation = authGeneration;
     const saveCreds = async () => {
+        // Credentials were discarded while this socket was closing; writing the
+        // stale state back would resurrect the session WhatsApp just rejected.
+        if (generation !== authGeneration) return;
         const target = path.join(AUTH_DIR, 'creds.json');
         const temp = `${target}.${process.pid}.${Date.now()}.tmp`;
         const data = JSON.stringify(state.creds, baileys.BufferJSON.replacer);
@@ -309,6 +359,10 @@ async function startBaileys() {
             await handle.sync();
         } finally {
             await handle.close();
+        }
+        if (generation !== authGeneration) {
+            await fs.promises.rm(temp, { force: true });
+            return;
         }
         try {
             await fs.promises.rename(temp, target);
@@ -335,6 +389,8 @@ async function startBaileys() {
         logger,
     });
 
+    const directory = new GroupDirectory(sock);
+    const pushNameCache = new Map(); // group and sender -> pushName
     sock.ev.on('creds.update', () => {
         queueCredsSave(saveCreds).catch((e) => {
             console.error('[whatsapp-bridge] Failed to persist credentials:', e.message);
@@ -363,7 +419,7 @@ async function startBaileys() {
             reconnectAttempts = 0;
             backoffFloorMs = 0;
             consecutiveVersionRejects = 0;
-            sawReplaced = false;
+            sessionRecovery.onConnected();
             botId = sock.user?.id || '';
             // Baileys v7 sometimes omits lid from sock.user — fall back to creds.
             botLid = sock.user?.lid || state.creds?.me?.lid || '';
@@ -428,34 +484,37 @@ async function startBaileys() {
                 scheduleRestart();
             };
 
-            switch (statusCode) {
-                case DisconnectReason.loggedOut: // 401
-                    // Preserve the linked-device credentials. A 401 can follow a
-                    // transient socket conflict; unlinking must remain an explicit
-                    // user action through /logout.
-                    sawReplaced = false;
-                    requestRepair('Logged out');
-                    break;
+            const closeKind = statusCode === DisconnectReason.loggedOut ? 'logged_out'
+                : statusCode === DisconnectReason.badSession ? 'bad_session'
+                    : statusCode === DisconnectReason.connectionReplaced ? 'connection_replaced'
+                        : 'transient';
+            const decision = sessionRecovery.onClose(closeKind);
 
-                case DisconnectReason.badSession: // 500 — auth files corrupt
-                    requestRepair('Bad session');
-                    break;
-
-                case DisconnectReason.connectionReplaced: // 440
-                    // Another socket took over this session. Reconnecting would
-                    // restart the war and end in a false 401 wipe. Keep creds and
-                    // reconnect once after a long backoff instead of hammering.
-                    console.log('[whatsapp-bridge] Connection replaced — backing off, creds preserved');
-                    sawReplaced = true;
-                    reconnectAttempts = Math.max(reconnectAttempts, 3); // ~24s+ delay
-                    scheduleRestart();
-                    break;
-
-                default:
-                    // restartRequired (515), timedOut (408), connectionClosed (428),
-                    // unavailableService (503), network flaps — all transient.
-                    // Keep creds and reconnect with backoff.
-                    scheduleRestart();
+            if (decision.action === 'reset_auth') {
+                // Repeated 401s that a connection conflict cannot explain: the
+                // linked-device session is gone. Reconnecting with it would loop
+                // forever without ever emitting a QR, so discard it instead.
+                discardRejectedSession(decision);
+            } else if (closeKind === 'connection_replaced') {
+                // Another socket took over this session. Reconnecting would
+                // restart the war and end in a false 401 wipe. Keep creds and
+                // reconnect once after a long backoff instead of hammering.
+                console.log('[whatsapp-bridge] Connection replaced — backing off, creds preserved');
+                reconnectAttempts = Math.max(reconnectAttempts, 3); // ~24s+ delay
+                scheduleRestart();
+            } else if (closeKind === 'logged_out') {
+                // First 401, or a 401 that followed a replace: treat it as
+                // possibly transient conflict fallout and keep the credentials.
+                requestRepair(decision.conflict
+                    ? 'Logged out right after a connection conflict'
+                    : 'Logged out (unconfirmed)');
+            } else if (closeKind === 'bad_session') {
+                requestRepair('Bad session');
+            } else {
+                // restartRequired (515), timedOut (408), connectionClosed (428),
+                // unavailableService (503), network flaps — all transient.
+                // Keep creds and reconnect with backoff.
+                scheduleRestart();
             }
             pushStatus();
             return;
@@ -511,7 +570,8 @@ async function startBaileys() {
             // Remember display names of group members so quoted authors resolve
             if (isGroup && msg.pushName && sender) {
                 if (pushNameCache.size > 2000) pushNameCache.clear();
-                pushNameCache.set(sender, msg.pushName);
+                pushNameCache.set(`${jid}:${sender}`, msg.pushName);
+                if (altSender) pushNameCache.set(`${jid}:${altSender}`, msg.pushName);
             }
 
             // Extract text, including document captions wrapped by WhatsApp.
@@ -525,38 +585,6 @@ async function startBaileys() {
                 continue;
             }
 
-            // Extract media if present. Baileys performs the decryption before
-            // bytes are forwarded to the Python channel.
-            const mediaDownloadFailed = [];
-            const downloadMedia = async (kind) => {
-                try {
-                    return await downloadInboundMedia({
-                        message: msg, content, kind, downloadMediaMessage, logger,
-                    });
-                } catch (e) {
-                    mediaDownloadFailed.push(kind);
-                    console.error('[whatsapp-bridge] Failed to download %s: %s', kind, e.message);
-                    return null;
-                }
-            };
-            const image = await downloadMedia('image');
-            const audio = await downloadMedia('audio');
-            const video = await downloadMedia('video');
-
-            let document = null;
-            let documentDownloadFailed = false;
-            if (content?.documentMessage) {
-                try {
-                    document = await downloadInboundDocument({
-                        message: msg, content, downloadMediaMessage, logger,
-                    });
-                } catch (e) {
-                    documentDownloadFailed = true;
-                    mediaDownloadFailed.push('document');
-                    console.error('[whatsapp-bridge] Failed to download document:', e.message);
-                }
-            }
-
             // Extract shared location (static or live). Coordinates are metadata,
             // so no media download is required.
             const location = extractInboundLocation(content);
@@ -564,7 +592,7 @@ async function startBaileys() {
             if (isGroup) {
                 console.log('[whatsapp-bridge] GROUP MSG keys:', JSON.stringify(Object.keys(msg.message || {})),
                     'unwrapped:', JSON.stringify(Object.keys(content || {})));
-                console.log('[whatsapp-bridge] GROUP MSG from:', sender, 'text:', text?.substring(0, 100));
+                console.log('[whatsapp-bridge] GROUP MSG from:', sender, 'text length:', text?.length);
             }
 
             // Extract reply/quoted context (contextInfo lives on whichever message type is present)
@@ -573,12 +601,6 @@ async function startBaileys() {
                 || content?.videoMessage?.contextInfo
                 || content?.documentMessage?.contextInfo
                 || content?.audioMessage?.contextInfo;
-            // Log every inbound message without logging attachment contents.
-            console.log('[whatsapp-bridge] MSG id=%s from=%s jid=%s group=%s text_len=%d image=%s audio=%s video=%s document=%s media_download_failed=%s forwarded=%s location=%s',
-                messageId, sender, jid, isGroup, text.length, !!image, !!audio, !!video, !!document,
-                mediaDownloadFailed.join(',') || '-',
-                contextInfo?.isForwarded ? `true(score=${contextInfo.forwardingScore || 0})` : false,
-                location ? `${location.latitude},${location.longitude}${location.is_live ? ' (live)' : ''}` : '-');
             let quotedDetails = null;
             let quotedIsBot = false;
             let quotedSender = '';
@@ -591,38 +613,22 @@ async function startBaileys() {
                     quotedIsBot = (botId && areJidsSameUser(quotedParticipant, botId))
                         || (botLid && areJidsSameUser(quotedParticipant, botLid));
                     quotedSender = quotedParticipant.split('@')[0].split(':')[0];
-                    quotedSenderName = pushNameCache.get(quotedSender) || '';
+                    quotedSenderName = pushNameCache.get(`${jid}:${quotedSender}`) || '';
                 } else {
-                    console.log('[whatsapp-bridge] WARNING: quoted message without participant:', JSON.stringify(contextInfo));
+                    console.log('[whatsapp-bridge] WARNING: quoted message without participant');
                 }
             }
 
-            // Check if bot is @mentioned
-            const mentionedJids = contextInfo?.mentionedJid || [];
-            let botMentioned = mentionedJids.some(
-                m => (botId && areJidsSameUser(m, botId))
-                    || (botLid && areJidsSameUser(m, botLid))
+            const { botMentioned, otherMentioned } = groupMentions(
+                contextInfo?.mentionedJid, isGroup ? text : '', botId, botLid, areJidsSameUser,
             );
-            // Fallback: check text for @bot_number if contextInfo didn't have mentions.
-            // In LID-addressed groups the mention text carries the LID digits, not the phone.
-            if (!botMentioned && isGroup && text) {
-                const botPhone = botId ? botId.split(':')[0].split('@')[0] : '';
-                const botLidDigits = botLid ? botLid.split(':')[0].split('@')[0] : '';
-                if ((botPhone && text.includes('@' + botPhone)) ||
-                    (botLidDigits && text.includes('@' + botLidDigits))) {
-                    botMentioned = true;
-                }
-            }
-            if (isGroup) {
-                console.log('[whatsapp-bridge] mentionedJids:', JSON.stringify(mentionedJids), 'botMentioned:', botMentioned, 'quotedIsBot:', quotedIsBot, 'botId:', botId, 'botLid:', botLid);
-            }
 
-            const groupName = isGroup ? await getGroupSubject(jid) : null;
+            const group = isGroup
+                ? await directory.context(jid, text, [botId, botLid])
+                : { group_name: null };
 
-            postCallback({
-                from: sender, jid, message_id: messageId, text, image, audio, video, document, location,
-                document_download_failed: documentDownloadFailed,
-                media_download_failed: mediaDownloadFailed,
+            const payload = {
+                from: sender, jid, message_id: messageId, text, location,
                 message_timestamp: messageTimestamp,
                 content_type: contentType,
                 wrapper_types: wrapperTypes,
@@ -635,36 +641,45 @@ async function startBaileys() {
                 quoted_message: quotedDetails,
                 is_group: isGroup,
                 bot_mentioned: botMentioned,
+                other_mentioned: isGroup && otherMentioned,
                 quoted_is_bot: quotedIsBot,
                 quoted_sender: quotedSender,
                 quoted_sender_name: quotedSenderName,
-                group_name: groupName,
+                ...group,
                 pushName: msg.pushName || '',
+            };
+            await deliverInbound({
+                payload, content, message: msg, downloadMediaMessage, logger, postCallback,
             });
         }
     });
 }
 
-function postCallback(payload) {
-    const http = require('http');
-    const url = new URL(CALLBACK_URL);
+async function postCallback(payload) {
     const body = JSON.stringify(payload);
-    const req = http.request({
-        hostname: url.hostname,
-        port: url.port || 80,
-        path: url.pathname,
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(body),
-            'Authorization': `Bearer ${CALLBACK_SECRET}`,
-        },
-    }, (res) => {
-        res.resume(); // drain
-    });
-    req.on('error', (e) => console.error('[whatsapp-bridge] Callback error:', e.message));
-    req.write(body);
-    req.end();
+    try {
+        const response = await fetch(CALLBACK_URL, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${CALLBACK_SECRET}`,
+            },
+            body,
+            signal: AbortSignal.timeout(30000),
+        });
+        if (!response.ok) {
+            await response.body?.cancel();
+            if (response.status >= 400) {
+                console.error('[whatsapp-bridge] Callback HTTP %d bytes=%d document=%s',
+                    response.status, Buffer.byteLength(body), !!payload.document);
+            }
+            throw new Error(`HTTP ${response.status}`);
+        }
+        return await response.json();
+    } catch (error) {
+        console.error('[whatsapp-bridge] Callback error:', error.message);
+        return null;
+    }
 }
 
 // ---- REST API ----

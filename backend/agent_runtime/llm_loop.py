@@ -25,6 +25,10 @@ from typing import Dict, Any, List, Optional
 
 from config import AGENT_PARALLEL_TOOL_WAIT_TIMEOUT
 from backend.reasoning_effort import resolve_reasoning_effort
+from backend.tool_payload import compact_tool_json
+from backend.result_pages import READER, ResultPages, can_page, reader_schema, render_output
+from backend.turn_prefix import with_turn_prefix
+from backend.tool_exposure import ToolExposure
 
 _logger = logging.getLogger(__name__)
 
@@ -219,7 +223,10 @@ from backend.agent_runtime.output_parser import (
 )
 
 from models.db import db
-from backend.llm_client import llm_client, strip_thinking_tags, LLMClient, _split_trailing_think_close, effective_output_tokens
+from backend.llm_client import (
+    llm_client, strip_thinking_tags, LLMClient, _split_trailing_think_close,
+    effective_output_tokens, is_context_overflow,
+)
 
 # ── Tiktoken-based token counter (cached encoding) ────────────────────────
 _tiktoken_enc = None
@@ -288,6 +295,73 @@ def _reasoning_fallback_safe(reasoning_text: str, finish_reason: str) -> bool:
         return False
     if len(reasoning_text) > _MAX_PROMOTABLE_REASONING_CHARS:
         return False
+    return True
+
+
+# Distinguish a rule's input from its result without asking for a second solution.
+_READ_FOLLOWUP = (
+    "Reuse verified work. For a field that triggers an adjustment, report its "
+    "pre-adjustment value unless another stage is requested. Briefly check all "
+    "fields against the evidence and follow the requested format."
+)
+
+
+def _can_keep_budget_tool_calls(choice: dict, tools: Optional[list],
+                                required_tool: Optional[str]) -> bool:
+    """Keep only complete native reads offered on this attempt.
+
+    This is a retry decision, never authorization. Normal tool guards,
+    approvals and execution still run. Free text cannot be checked this way.
+    """
+    msg = choice.get("message") or {}
+    calls = msg.get("tool_calls")
+    if (choice.get("finish_reason") != "tool_calls" or msg.get("refusal")
+            or not isinstance(calls, list) or not calls):
+        return False
+
+    offered = {}
+    for tool in tools or ():
+        fn = tool.get("function") if isinstance(tool, dict) else None
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+            offered[fn["name"]] = fn
+    seen = set()
+    for call in calls:
+        if not isinstance(call, dict) or call.get("type") != "function":
+            return False
+        cid, fn = call.get("id"), call.get("function")
+        if not isinstance(cid, str) or not cid.strip() or cid in seen or not isinstance(fn, dict):
+            return False
+        seen.add(cid)
+        name = fn.get("name")
+        if (not isinstance(name, str) or name not in _READ_ONLY_TOOLS or name not in offered
+                or (required_tool and name != required_tool)):
+            return False
+        raw = fn.get("arguments")
+        if not isinstance(raw, str) or len(raw) > MAX_TOOL_RESULT_CHARS:
+            return False
+        try:
+            args = json.loads(raw)
+        except (ValueError, RecursionError):
+            return False
+        params = offered[name].get("parameters")
+        if not isinstance(args, dict) or not isinstance(params, dict) or params.get("type") != "object":
+            return False
+        required = params.get("required", [])
+        fields = params.get("properties", {})
+        if not isinstance(required, list) or not isinstance(fields, dict):
+            return False
+        if not all(isinstance(k, str) and k in args for k in required):
+            return False
+        # Only skip recovery for the simple scalar schemas used by built-in reads.
+        for key, value in args.items():
+            field = fields.get(key)
+            if not isinstance(field, dict):
+                return False
+            if field.get("type") == "string":
+                if not isinstance(value, str) or not value.strip():
+                    return False
+            elif field.get("type") != "integer" or type(value) is not int:
+                return False
     return True
 
 
@@ -421,7 +495,8 @@ def _persist_agent_state_split(ms, agent_id, session_id, db_agent_id=None):
 
     # Per-session: merge with existing so extra keys set by other components
     # (e.g. active_workspace) are preserved.
-    existing_session_raw = db.get_session_state(session_id, agent_id=agent_id)
+    owner = db_agent_id or agent_id
+    existing_session_raw = db.get_session_state(session_id, agent_id=owner)
     try:
         session_data = json.loads(existing_session_raw) if existing_session_raw else {}
     except (ValueError, TypeError):
@@ -437,7 +512,7 @@ def _persist_agent_state_split(ms, agent_id, session_id, db_agent_id=None):
         'auto_trivial': data.get('auto_trivial', False),
         'cmp': data.get('cmp'),
     })
-    db.upsert_session_state(session_id, json.dumps(session_data), agent_id=agent_id)
+    db.upsert_session_state(session_id, json.dumps(session_data), agent_id=owner)
 
 
 def _persist_context_usage(session_id, agent_id, usage):
@@ -466,6 +541,10 @@ from config import (AGENT_MAX_TOOL_ITERATIONS as MAX_TOOL_ITERATIONS,
                     AGENT_MAX_TOOL_RESULT_CHARS as MAX_TOOL_RESULT_CHARS,
                     AGENT_TIMEOUT_RETRIES as MAX_TIMEOUT_RETRIES,
                     ACTIVE_CONTEXT_MODE,
+                    SELECTIVE_TOOL_EXPOSURE,
+                    REUSE_OVER_BUDGET_READS,
+                    DEDUPLICATE_SKILL_CONTEXT,
+                    TOOL_RESULT_PAGING, TOOL_COMPRESSION_ENABLED,
                     ACTIVE_CONTEXT_SOFT_TOKENS,
                     ACTIVE_CONTEXT_CAPACITY_PERCENT,
                     ACTIVE_CONTEXT_RECENT_GROUPS,
@@ -666,7 +745,8 @@ def run_tool_loop(agent: Dict[str, Any],
                   llm_log_path: str,
                   inject_queue=None,
                   session_db_agent_id: str = None,
-                  context_epoch: int = 0) -> tuple:
+                  context_epoch: int = 0,
+                  get_context_epoch=None) -> tuple:
     """Call LLM in a loop, executing tool calls until a final text response.
 
     Returns (response_text, tool_trace, timeline) where:
@@ -689,6 +769,15 @@ def run_tool_loop(agent: Dict[str, Any],
     db_agent_id = session_db_agent_id or agent_id  # which per-agent DB owns this session
     external_user_id = agent_context.get('user_id')
     channel_id = agent_context.get('channel_id')
+
+    # Apply identical formatting to restored history and fresh tool results.
+    # Replace entries without modifying shared chatlog/prefetch dictionaries.
+    for index, msg in enumerate(messages):
+        if msg.get("role") == "tool":
+            content = msg.get("content")
+            compact = compact_tool_json(content)
+            if compact is not content:
+                messages[index] = {**msg, "content": compact}
 
     chatlog = chatlog_manager.get(db_agent_id, session_id)
     # Ordinal of THIS turn (1-based): count prior completed turns before appending
@@ -720,6 +809,10 @@ def run_tool_loop(agent: Dict[str, Any],
 
     def _is_mutating_tool(tool_name: str) -> bool:
         """Return whether a tool represents implementation work."""
+        if _pages and tool_name == READER:
+            return False
+        if _exposure and tool_name == _exposure.loader_name:
+            return False
         return tool_name not in _READ_ONLY_TOOLS and tool_name not in {
             'set_mode', 'save_plan', 'update_tasks', 'state',
             'switch_path', 'new_path',
@@ -779,9 +872,12 @@ def run_tool_loop(agent: Dict[str, Any],
     _guard_context = {**_gate_context,
                       'turn_metadata': dict(agent_context.get('trusted_turn_metadata') or {})}
 
+    # Preserve the turn's memory policy even if a new user message arrives before we save the reply.
+    reply_flags = {'no_memory': True} if agent_context.get('no_memory_turn') else {}
+
     def _finalize_gate_response(response: str, source: str):
         duration = round(time.time() - _loop_start_time, 1)
-        metadata = {'plugin_gate': source, 'thinking_duration': duration}
+        metadata = {'plugin_gate': source, 'thinking_duration': duration, **reply_flags}
         message_id = _message_id(db.add_chat_message(
             session_id, 'assistant', response,
             agent_id=db_agent_id, metadata=metadata,
@@ -830,7 +926,21 @@ def run_tool_loop(agent: Dict[str, Any],
     else:
         _builtin_chain = []
 
+    _exposure = None
+    _pages = None
+
+    def _reader_allowed():
+        state = agent_context.get('agent_state')
+        return (not (state and state.is_blocked(READER))
+                and (get_context_epoch is None or get_context_epoch(session_id) == _effective_epoch))
+
     def builtin_exec(fn_name, args):
+        if _pages and fn_name == READER:
+            if not _reader_allowed():
+                return {'error': 'Result reference unavailable in this context.'}
+            return _pages.read(args)
+        if _exposure and fn_name == _exposure.loader_name:
+            return _exposure.load()
         for _exec in _builtin_chain:
             result = _exec(fn_name, args)
             if result is not None:
@@ -856,14 +966,14 @@ def run_tool_loop(agent: Dict[str, Any],
     _batch_tool_keys: list = []
     # Tool names of the same batch (neutral-batch classification).
     _batch_tool_names: list = []
-    # Continuation-nudge tracker
-    _continuation_nudge_count: int = 0
-    _last_nudged_content: Optional[str] = None  # content of the message that triggered a nudge
+    from backend.agent_runtime.turn_completion import TurnCompletion
+    completion_guard = TurnCompletion(messages)
     # Message-injection scanner: hashes of already-scanned user messages (Layer A)
     _scanned_message_hashes: set = set()
     # Thinking budget cap state (Phase 2: small model efficiency)
     _thinking_token_count: int = 0       # running tally of thinking tokens this turn
-    _thinking_budget_aborted: bool = False  # set True after first budget abort — prevents re-triggering
+    _thinking_disabled = False  # request thinking-off for the remainder of this turn
+    _verify_read = False
     # After a generation_timeout (reasoning ate the whole output budget) the retry
     # reuses the same output budget for ONE call; None = use the model's normal
     # budget. It must never be shrunk: a smaller cap only shortens the window in
@@ -880,8 +990,6 @@ def run_tool_loop(agent: Dict[str, Any],
 
     # Restore persisted skill state for this session (survives across turns until unload or clear)
     _skill_system_mds: dict = dict(session_skill_mds.get(session_id, {}))
-    # Track which skill SYSTEM.md have been fully injected this loop (for compact receipts)
-    _injected_skills: set = set()
     _loaded_lazy_skills: dict = {
         sk_id: [td.get('function', {}).get('name', '') for td in tds]
         for sk_id, tds in session_skill_tools.get(session_id, {}).items()
@@ -989,7 +1097,7 @@ def run_tool_loop(agent: Dict[str, Any],
         pruned = []
         for t in tools_list:
             fn_name = t.get('function', {}).get('name', '')
-            if _tool_survives_pruning(
+            if (_pages and fn_name == READER) or fn_name == _required_tool or _tool_survives_pruning(
                     fn_name,
                     essential=_ESSENTIAL_TOOLS,
                     builtin_fns=_builtin_tool_fns,
@@ -1014,7 +1122,7 @@ def run_tool_loop(agent: Dict[str, Any],
     # request budget scales its local estimate by it once the model is known.
     _calibration_seed = None
     try:
-        _session_raw = db.get_session_state(session_id, agent_id=agent_id)
+        _session_raw = db.get_session_state(session_id, agent_id=db_agent_id)
         _session_data = json.loads(_session_raw) if _session_raw else {}
         if isinstance(_session_data, dict):
             if _session_data.get('service_tier') == 'priority':
@@ -1331,6 +1439,32 @@ def run_tool_loop(agent: Dict[str, Any],
     for _pre_inj in _pre_run_interceptors(agent_id, '', messages, session_id=session_id):
         messages.append(_pre_inj)
 
+    # Only select from the already authorized catalog. Never defer third-party
+    # functions that happen to share a name with one of the specialist tools.
+    if (SELECTIVE_TOOL_EXPOSURE and max_tool_iterations >= 4
+            and agent.get('builtin_tools_enabled', True)
+            and not agent.get('is_explorer') and not _is_subagent and not agent.get('is_subagent')):
+        _protected = {tid.rsplit(':', 1)[-1] for tid in (_assigned or ())
+                      if tid and tid.startswith(('skill:', 'plugin:'))}
+        _protected.update(_eager_skill_fns)
+        if str(external_user_id).startswith('__agent__'):
+            _protected.update(('send_channel_message', 'resolve_agent_approval'))
+        _exposure = ToolExposure.create(
+            tools, messages, required=_required_tool, protected=_protected,
+            restored=[fn for group in _loaded_lazy_skills.values() for fn in group])
+        if _exposure:
+            _available_tool_names.add(_exposure.loader_name)
+            for _md in _skill_system_mds.values():
+                _exposure.observe_message({'role': 'system', 'content': _md})
+
+    # A reader is advertised only once there is something to read. Never
+    # persist it to the session registry or grant a new execution permission.
+    if (TOOL_RESULT_PAGING and TOOL_COMPRESSION_ENABLED and max_tool_iterations >= 3
+            and agent.get('builtin_tools_enabled', True) and not agent.get('is_explorer')
+            and not _is_subagent and not agent.get('is_subagent') and session_id
+            and READER not in _available_tool_names | _eager_skill_fns | _assigned_tool_fns):
+        _pages = ResultPages(MAX_TOOL_RESULT_CHARS)
+
     _iteration = 0          # counts actual tool-call rounds (what the user sees)
     _llm_call_count = 0      # counts every LLM API call (safety net for non-tool loops)
     _max_llm_calls = max_tool_iterations * 10  # hard cap on total LLM calls
@@ -1421,8 +1555,12 @@ def run_tool_loop(agent: Dict[str, Any],
                     ))
                 except queue.Empty:
                     break
+            _prior_epoch = _effective_epoch
             injected_parts, _effective_epoch = apply_epoch_aware_injections(
                 messages, injected_items, _effective_epoch, session_id)
+            if _pages is not None and _prior_epoch != _effective_epoch:
+                _pages = ResultPages(MAX_TOOL_RESULT_CHARS)
+                _available_tool_names.discard(READER)
             if injected_parts:
                 merged = "\n\n".join(injected_parts)
                 if _native_image_mode:
@@ -1432,6 +1570,9 @@ def run_tool_loop(agent: Dict[str, Any],
                     merged = _native_images.strip_describe_image_hints(
                         [{'role': 'user', 'content': merged}])[0].get('content', merged)
                 messages.append({"role": "user", "content": merged})
+                completion_guard = TurnCompletion(messages)
+                if _exposure:
+                    _exposure.observe_message(messages[-1])
                 # Reset iteration counter so injected tasks (e.g. next kanban task in
                 # autopilot mode) each get a fresh budget instead of sharing the counter
                 # with the previous task. Capped at MAX_INJECTIONS_PER_LOOP to prevent
@@ -1456,50 +1597,6 @@ def run_tool_loop(agent: Dict[str, Any],
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
                 })
-
-        # Inject / update mental state system message before each LLM call
-        ms = agent_context.get('agent_state')
-        if ms is not None:
-            state_msg = {"role": "system",
-                         "content": ms.render(agent_id=agent_id,
-                                              cmp_enabled=bool(agent_context.get('enable_cmp')),
-                                              agent_name=agent_context.get('agent_name')
-                                                         or agent_context.get('name'),
-                                              update_tasks_available='update_tasks' in _available_tool_names)}
-            state_idx = next(
-                (i for i, m in enumerate(messages)
-                 if m.get('role') == 'system' and '## Agent State' in m.get('content', '')),
-                None
-            )
-            if state_idx is not None:
-                messages[state_idx] = state_msg
-            else:
-                messages.insert(1, state_msg)
-
-        # Inject / update persistent skill SYSTEM.md as system messages (re-injected each iteration
-        # so skill instructions survive summarization in long conversations).
-        # On subsequent iterations skills already injected get a compact receipt instead
-        # of the full SYSTEM.md to save tokens.
-        for sk_id, sk_content in _skill_system_mds.items():
-            marker = f'## Skill Context: {sk_id}'
-            if sk_id in _injected_skills:
-                sk_msg = {
-                    "role": "system",
-                    "content": f'{marker}\n\n[Skill "{sk_id}" is loaded. Refer to earlier system message for full instructions.]'
-                }
-            else:
-                sk_msg = {"role": "system", "content": f"{marker}\n\n{sk_content}"}
-                _injected_skills.add(sk_id)
-            sk_idx = next(
-                (i for i, m in enumerate(messages)
-                 if m.get('role') == 'system' and marker in m.get('content', '')),
-                None
-            )
-            if sk_idx is not None:
-                messages[sk_idx] = sk_msg
-            else:
-                insert_at = 2 if agent_context.get('agent_state') is not None else 1
-                messages.insert(insert_at, sk_msg)
 
         # ── Layer A: Incoming Message Guard (pre-LLM injection scan) ──
         _inj_cfg_a = _agent_ig_config
@@ -1540,15 +1637,45 @@ def run_tool_loop(agent: Dict[str, Any],
         from backend.agent_runtime.active_context import (
             ActiveContextProjection, project_active_context, resolve_soft_token_threshold)
         from backend.llm_usage_events import estimate_context_tokens
-        _effective_tools = _prune_tools(tools, _iteration) if tools else None
+        ms = agent_context.get('agent_state')
+        if _exposure and ms and ms.is_blocked(_exposure.loader_name):
+            # A state allowlist may permit the actual tools but not discovery.
+            _available_tool_names.discard(_exposure.loader_name)
+            _exposure = None
+        _offered = tools
+        if _pages:
+            if _reader_allowed():
+                _offered = [*tools, reader_schema()]
+                _available_tool_names.add(READER)
+            else:
+                _available_tool_names.discard(READER)
+        if _exposure:
+            # Append the reader through the same ordered tail as lazy
+            # skills so later schema promotions cannot move it.
+            if _iteration >= max_tool_iterations - 2:
+                _exposure.load()
+            _effective_tools = _exposure.view(_offered)
+        else:
+            _effective_tools = _prune_tools(_offered, _iteration) if _offered else None
         _active_context_threshold = resolve_soft_token_threshold(
             ACTIVE_CONTEXT_SOFT_TOKENS,
             (agent_model_config or {}).get('context_window') or _global_context_window,
             ACTIVE_CONTEXT_CAPACITY_PERCENT,
         )
+        # Render on every attempt so changes to plan files, mode, CMP, task
+        # age and permissions are visible without mutating canonical history.
+        _state_text = ms.render(
+            agent_id=agent_id,
+            cmp_enabled=bool(agent_context.get('enable_cmp')),
+            agent_name=agent_context.get('agent_name') or agent_context.get('name'),
+            update_tasks_available='update_tasks' in _available_tool_names,
+        ) if ms is not None else None
+        _turn_messages = with_turn_prefix(
+            messages, _skill_system_mds, _state_text, agent_context.get('_turn_clock'),
+            deduplicate=DEDUPLICATE_SKILL_CONTEXT)
         try:
             _active_projection = project_active_context(
-                messages,
+                _turn_messages,
                 _effective_tools,
                 mode=ACTIVE_CONTEXT_MODE,
                 recent_completed_groups=ACTIVE_CONTEXT_RECENT_GROUPS,
@@ -1558,11 +1685,11 @@ def run_tool_loop(agent: Dict[str, Any],
             )
         except Exception as _active_exc:
             _active_projection = ActiveContextProjection(
-                messages=messages, mode=ACTIVE_CONTEXT_MODE, applied=False,
+                messages=_turn_messages, mode=ACTIVE_CONTEXT_MODE, applied=False,
                 failed_open=True,
                 error=f"{type(_active_exc).__name__}: {_active_exc}",
-                canonical_tokens=estimate_context_tokens(messages, _effective_tools),
-                projected_tokens=estimate_context_tokens(messages, _effective_tools),
+                canonical_tokens=estimate_context_tokens(_turn_messages, _effective_tools),
+                projected_tokens=estimate_context_tokens(_turn_messages, _effective_tools),
                 receipt_tokens=0, completed_groups=0, compacted_groups=0,
                 retained_groups=0,
             )
@@ -1592,7 +1719,7 @@ def run_tool_loop(agent: Dict[str, Any],
             if (_active_projection.mode == 'enforced'
                 and _active_projection.applied
                 and not _active_projection.failed_open)
-            else messages
+            else _turn_messages
         )
         # Images that tools returned this turn follow the same per-turn native decision as user
         # images (on this request's copy only)
@@ -1605,7 +1732,7 @@ def run_tool_loop(agent: Dict[str, Any],
         _request = EffectiveRequest(
             messages=_request_messages,
             tools=_effective_tools,
-            canonical_message_tokens=estimate_context_tokens(messages, None),
+            canonical_message_tokens=estimate_context_tokens(_turn_messages, None),
             effective_message_tokens=estimate_context_tokens(_request_messages, None),
             initial_tool_tokens=estimate_context_tokens([], tools),
             effective_tool_tokens=estimate_context_tokens([], _effective_tools),
@@ -1625,12 +1752,15 @@ def run_tool_loop(agent: Dict[str, Any],
         event_stream.emit('active_context_projection', {
             'agent_id': agent_id,
             'session_id': session_id,
+            'result_reference_count': len(_pages) if _pages else 0,
+            'selective_tool_exposure': bool(_exposure),
+            'deferred_tool_count': len(_exposure.pending) if _exposure else 0,
             **_active_projection.metrics(),
             **_request.metrics(),
         })
 
         # LOCK ORDERING: Main path — llm_lock only. No other locks held here.
-        _enable_thinking_this_call = not _thinking_budget_aborted
+        _enable_thinking_this_call = not _thinking_disabled
         _thinking_stream = _new_thinking_stream(agent_id, session_id)
         # This final preflight is intentionally adjacent to the provider call:
         # prior projection is advisory; every actual provider/model target gets
@@ -1643,6 +1773,8 @@ def run_tool_loop(agent: Dict[str, Any],
         _planned_max_tokens = _retry_output_cap or effective_output_tokens(
             _cfg_primary.get('max_tokens'), bool(_cfg_primary.get('thinking')),
             _enable_thinking_this_call, _cfg_primary.get('thinking_budget'))
+        # Restore a verification step without repeating the read. Keep this
+        # hint out of canonical history and never follow an injected user turn.
         _budget_plan = plan_request(
             _request.messages, _request.tools, tool_choice=_required_choice,
             context_window=_cfg_primary.get('context_window') or _global_context_window,
@@ -1653,7 +1785,9 @@ def run_tool_loop(agent: Dict[str, Any],
             enforce=REQUEST_BUDGET_MODE == 'enforced',
             calibration=_budget_calibration,
             stub_through=_budget_stub_through,
+            tool_followup=_READ_FOLLOWUP if _verify_read else None,
         )
+        _verify_read = False
         _budget_stub_through = _budget_plan.stub_through
         _sent_local_tokens = _budget_plan.local_tokens
         event_stream.emit('llm_request_budget', {
@@ -1803,6 +1937,20 @@ def run_tool_loop(agent: Dict[str, Any],
 
         if not result.get('success'):
             error_type = result.get('error_type', '')
+            # A different target may have less room. Never let a transient
+            # hint replace the real last user message during recovery.
+            if _budget_plan.tool_followup_added:
+                _request = _request.derive(messages=_request.messages[:-1])
+
+            _resp_val = result.get('response', 'Unknown error')
+            if isinstance(_resp_val, dict):
+                _resp_val = _resp_val.get('error') or str(_resp_val)
+            error_detail = result.get('error_detail') or str(_resp_val)
+            _is_context_exceeded = (
+                error_type == 'context_length_error'
+                or result.get('context_overflow')
+                or is_context_overflow(str(error_detail))
+            )
 
             # llama.cpp failed to parse tool call arguments as JSON. Two common causes:
             # 1. Content was truncated mid-generation (max_tokens hit) — string never closed.
@@ -1836,7 +1984,8 @@ def run_tool_loop(agent: Dict[str, Any],
                 continue
 
             # Auto-retry on transient provider/connection errors (no partial output to preserve)
-            if error_type in ('provider_error', 'connection_error') and timeout_retries < max_timeout_retries:
+            if (error_type in ('provider_error', 'connection_error')
+                    and not _is_context_exceeded and timeout_retries < max_timeout_retries):
                 timeout_retries += 1
                 from backend.agent_runtime import explorer as _explorer
                 _has_fallback = bool(
@@ -1917,7 +2066,7 @@ def run_tool_loop(agent: Dict[str, Any],
                         # (Kanban #928).
                         if _planned_max_tokens:
                             _retry_output_cap = _planned_max_tokens
-                        _thinking_budget_aborted = True   # enable_thinking=False from now on
+                        _thinking_disabled = True   # enable_thinking=False from now on
                         _logger.warning(
                             "generation_timeout retry: keeping output budget %s, thinking disabled on the wire",
                             _planned_max_tokens)
@@ -1946,13 +2095,8 @@ def run_tool_loop(agent: Dict[str, Any],
             # to fall through to the compaction logic below — a blind retry would
             # just fail again with the same error, and the compaction/recovery
             # machinery never gets a chance to run.
-            _ctx_err_detail = (result.get('error_detail') or '').lower()
-            _ctx_is_exceeded = (
-                'context length' in _ctx_err_detail or 'context size' in _ctx_err_detail
-                or 'exceed_context' in _ctx_err_detail or 'exceeds the available context' in _ctx_err_detail
-            )
             if (error_type in ('llm_error', 'unknown_error') and timeout_retries < 1
-                    and not _ctx_is_exceeded):
+                    and not _is_context_exceeded):
                 timeout_retries += 1
                 _logger.warning(
                     "%s -- single retry for llm/unknown error before fallback", error_type)
@@ -1971,21 +2115,16 @@ def run_tool_loop(agent: Dict[str, Any],
             # primary model at least MIN_IMAGE_RETRIES attempts before
             # falling back — falling back to a non-vision model is a
             # dead-end for image requests.
+            # Output-budget exhaustion was handled above. A blind image
+            # retry cannot change the model's thinking settings or budget.
             _img_transient_types = (
-                'request_timeout', 'generation_timeout',
+                'request_timeout',
                 'provider_error', 'connection_error',
                 'llm_error', 'unknown_error',
             )
             if error_type in _img_transient_types:
                 # Don't retry context-exceeded errors — those need compaction
-                _img_err_lower = (result.get('error_detail') or '').lower()
-                _img_is_ctx = (
-                    'context length' in _img_err_lower
-                    or 'context size' in _img_err_lower
-                    or 'exceed_context' in _img_err_lower
-                    or 'exceeds the available context' in _img_err_lower
-                )
-                if (not _img_is_ctx
+                if (not _is_context_exceeded
                         and _messages_have_images(messages)
                         and timeout_retries < MIN_IMAGE_RETRIES):
                     _img_wait = min(2 ** (timeout_retries + 1), 30)  # 2s, 4s, 8s
@@ -2008,18 +2147,9 @@ def run_tool_loop(agent: Dict[str, Any],
                     timeout_retries += 1
                     continue
 
-            _resp_val = result.get('response', 'Unknown error')
-            if isinstance(_resp_val, dict):
-                _resp_val = _resp_val.get('error') or str(_resp_val)
-            error_detail = result.get('error_detail') or str(_resp_val)
             _logger.error("LLM error [%s]: %s", result.get('error_type', 'unknown'), error_detail)
 
             # Auto-compact on context size exceeded (one attempt only)
-            _err_lower = error_detail.lower()
-            _is_context_exceeded = (
-                'context length' in _err_lower or 'context size' in _err_lower
-                or 'exceed_context' in _err_lower or 'exceeds the available context' in _err_lower
-            )
             if _is_context_exceeded and not _compaction_attempted:
                 _compaction_attempted = True
                 _logger.warning("Context size exceeded for session %s — attempting emergency compaction", session_id)
@@ -2402,7 +2532,7 @@ def run_tool_loop(agent: Dict[str, Any],
         if _cu_prompt > 0:
             try:
                 _cu_completion = result.get('completion_tokens') or 0
-                _persist_context_usage(session_id, agent_id, {
+                _persist_context_usage(session_id, db_agent_id, {
                     'prompt_tokens': _cu_prompt,
                     'completion_tokens': _cu_completion,
                     'total_tokens': result.get('total_tokens') or (_cu_prompt + _cu_completion),
@@ -2514,45 +2644,45 @@ def run_tool_loop(agent: Dict[str, Any],
         else:
             content = ''
 
-        # ── Thinking Budget Cap (Phase 2) ──────────────────────────────────
-        # Track thinking tokens per turn. If the model spends too much of its
-        # context window deliberating instead of acting, abort the current
-        # response and retry with thinking disabled to force commitment.
-        if _thinking_budget > 0 and not _thinking_budget_aborted:
+        # The cap is checked after generation. Keep complete native calls
+        # on the normal guarded path instead of asking for them twice.
+        if _thinking_budget > 0 and not _thinking_disabled:
             _thinking_text = reasoning_text or thinking or ''
             _new_tokens = _count_tokens(_thinking_text)
             _thinking_token_count += _new_tokens
             if _thinking_token_count > _thinking_budget:
-                _thinking_budget_aborted = True
-                _budget_msg = (
-                    f"Thinking budget exceeded ({_thinking_token_count} > {_thinking_budget} tokens). "
-                    "Aborting turn — retrying with thinking disabled."
-                )
+                _thinking_disabled = True
+                _verify_read = (
+                    REUSE_OVER_BUDGET_READS and REQUEST_BUDGET_MODE == 'enforced'
+                    and _can_keep_budget_tool_calls(
+                        choice, _request.tools, _required_tool if _required_tool_pending else None))
                 _logger.warning("THINKING_BUDGET_EXCEEDED agent=%s session=%s tokens=%d/%d",
                                 agent_id, session_id, _thinking_token_count, _thinking_budget)
                 event_stream.emit('thinking_budget_exceeded', {
                     'agent_id': agent_id, 'session_id': session_id,
                     'external_user_id': external_user_id, 'channel_id': channel_id,
                     'tokens_used': _thinking_token_count, 'budget': _thinking_budget,
+                    'retry': not _verify_read,
                 })
-                # Save the current (aborted) response as intermediate context so
-                # the model sees its own output on the retry.
-                _thinking_budget_nudge = (
-                    "[thinking budget exceeded] Please commit to an implementation "
-                    "now. Stop deliberating and use your tools to make progress."
-                )
-                if reasoning_text:
-                    _asst_abort_msg: Dict[str, Any] = {
-                        "role": "assistant", "content": content or ''
-                    }
-                    _asst_abort_msg["reasoning_content"] = reasoning_text
-                    messages.append(_asst_abort_msg)
-                elif content:
-                    messages.append({"role": "assistant", "content": content})
-                messages.append({"role": "user", "content": _thinking_budget_nudge})
-                # Yield to ensure clean state transition (setImmediate-style).
-                time.sleep(0)
-                continue
+                if not _verify_read:
+                    # Save the current (aborted) response as intermediate context so
+                    # the model sees its own output on the retry.
+                    _thinking_budget_nudge = (
+                        "[thinking budget exceeded] Please commit to an implementation "
+                        "now. Stop deliberating and use your tools to make progress."
+                    )
+                    if reasoning_text:
+                        _asst_abort_msg: Dict[str, Any] = {
+                            "role": "assistant", "content": content or ''
+                        }
+                        _asst_abort_msg["reasoning_content"] = reasoning_text
+                        messages.append(_asst_abort_msg)
+                    elif content:
+                        messages.append({"role": "assistant", "content": content})
+                    messages.append({"role": "user", "content": _thinking_budget_nudge})
+                    # Yield to ensure clean state transition (setImmediate-style).
+                    time.sleep(0)
+                    continue
 
         # Fallback: recover tool calls from thinking/CoT content.
         # Handles models that emit tool calls inside thinking blocks instead
@@ -2604,7 +2734,12 @@ def run_tool_loop(agent: Dict[str, Any],
             _offered_names = {
                 t.get('function', {}).get('name', '') for t in _effective_tools}
             _offered_names.discard('')
+            if _exposure:
+                _offered_names.update(_exposure.pending)
             _claimed_tools = detect_unavailable_claims(content, sorted(_offered_names))
+            if _exposure and _claimed_tools:
+                for name in _claimed_tools:
+                    _exposure.observe(name)
             if _claimed_tools:
                 _false_unavail_nudges += 1
                 _logger.warning(
@@ -2622,6 +2757,18 @@ def run_tool_loop(agent: Dict[str, Any],
                 messages.append({"role": "user",
                                  "content": build_unavailability_nudge(_claimed_tools)})
                 continue
+
+        # Intercept before emitting an irreversible final channel message.
+        if not tool_calls and content and not stop_event.is_set():
+            decision = completion_guard.check(content, agent_id, session_id)
+            if decision:
+                action, feedback = decision
+                _logger.info("Turn completion guard action=%s", action)
+                if action == 'retry':
+                    messages.append({"role": "assistant", "content": content})
+                    messages.append({"role": "user", "content": feedback})
+                    continue
+                content = feedback
 
         if content:
             is_final = not bool(tool_calls)
@@ -2672,36 +2819,6 @@ def run_tool_loop(agent: Dict[str, Any],
                     messages.append({"role": "user", "content": _nudge_text})
                     continue
                 _logger.warning("Max recovery attempts reached — returning empty response")
-
-            # [DISABLED] Detect continuation phrases: LLM said it will continue but produced no tool calls.
-            # Nudge it to keep going; nudge is NOT saved to DB/history.
-            # elif should_nudge_continuation(content, _continuation_nudge_count) == "nudge":
-            #     _continuation_nudge_count += 1
-            #     _logger.debug("Continuation phrase detected — nudging LLM (%d/%d)",
-            #                   _continuation_nudge_count, MAX_CONTINUATION_NUDGES)
-            #     _last_nudged_content = content
-            #     _nudge_meta = {"reasoning_content": reasoning_text} if reasoning_text else None
-            #     db.add_chat_message(session_id, 'assistant', content, agent_id=db_agent_id, metadata=_nudge_meta)
-            #     chatlog.append({'type': 'intermediate', 'session_id': session_id, 'content': content})
-            #     _asst_nudge_msg: Dict[str, Any] = {"role": "assistant", "content": content}
-            #     if reasoning_text:
-            #         _asst_nudge_msg["reasoning_content"] = reasoning_text
-            #     messages.append(_asst_nudge_msg)
-            #     # Nudge injected internally only — not persisted to DB
-            #     messages.append({"role": "user", "content": CONTINUATION_NUDGE})
-            #     continue
-
-            # [DISABLED] If LLM responded with only [DONE], recover the last nudged content
-            # as the real final answer. The [DONE] itself is saved as intermediate
-            # in chatlog but the actual response is what the agent said before the nudge.
-            # elif content and content.strip() == "[DONE]":
-            #     db.add_chat_message(session_id, 'assistant', "[DONE]", agent_id=db_agent_id)
-            #     chatlog.append({'type': 'intermediate', 'session_id': session_id, 'content': "[DONE]"})
-            #     if _last_nudged_content:
-            #         content = _last_nudged_content
-            #         _logger.info("Recovered nudged content (%d chars) as final answer for [DONE]", len(content))
-            #     else:
-            #         content = ""
 
             # Normalize "[No response needed]" variants to empty to suppress sending
             if content and content.strip().lower().startswith("[no response"):
@@ -2769,6 +2886,7 @@ def run_tool_loop(agent: Dict[str, Any],
             # the final answer is accepted.
             _ms_reminder = agent_context.get('agent_state')
             if (_ms_reminder is not None
+                    and not completion_guard.incomplete
                     and not _task_reminder_fired
                     and not _explicit_task_update_turn
                     and _successful_mutation
@@ -2876,7 +2994,7 @@ def run_tool_loop(agent: Dict[str, Any],
             # Skip the auto-complete guess when the agent reconciled its task
             # list in response to the bookkeeping reminder — those statuses
             # are authoritative.
-            if (ms is not None and ms.mode == 'execute' and _successful_mutation
+            if (not completion_guard.incomplete and ms is not None and ms.mode == 'execute' and _successful_mutation
                     and not stop_event.is_set()
                     and not (_task_reminder_fired and _explicit_task_update_turn)):
                 completion = ms.completion_eligible(
@@ -2907,7 +3025,9 @@ def run_tool_loop(agent: Dict[str, Any],
                 else "(No response)"
             )
             _display_content = content or _empty_placeholder
-            _cl_meta = {'thinking_duration': _final_dur}
+            if reply_flags:
+                meta = {**(meta or {}), **reply_flags}
+            _cl_meta = {'thinking_duration': _final_dur, **reply_flags}
             if agent.get('send_intermediate_responses'):
                 _cl_meta['send_intermediate_responses'] = True
             if not content:
@@ -3129,6 +3249,8 @@ def run_tool_loop(agent: Dict[str, Any],
             })
             if _required_tool_pending and fn_name == _required_tool:
                 _required_tool_pending = False
+            if _exposure:
+                _exposure.observe(fn_name)
             _tool_call_counts[fn_name] = _tool_call_counts.get(fn_name, 0) + 1
             _tool_records.append((tc, fn_name, args, pt))
 
@@ -3236,7 +3358,10 @@ def run_tool_loop(agent: Dict[str, Any],
                 continue
 
             # --- Obtain tool_result ---
-            if i in _parallel_results:
+            blocked_reason = completion_guard.block(fn_name, args)
+            if blocked_reason:
+                tool_result = {'error': blocked_reason, 'blocked_by': 'turn_completion'}
+            elif i in _parallel_results:
                 tool_result = _parallel_results[i]
             else:
                 from backend.plugin_manager import check_tool_guards
@@ -3461,6 +3586,10 @@ def run_tool_loop(agent: Dict[str, Any],
                 if isinstance(tool_result, dict):
                     tool_result.pop('_safety', None)
 
+            # Keep executor metadata out of transcripts, including approved retries.
+            bash_cwd = (tool_result.pop('_bash_cwd', None)
+                        if fn_name == 'bash' and isinstance(tool_result, dict) else None)
+
             # Track lazy-skill state changes and publish their snapshot only after
             # tool_executed, preserving chat-stream ordering for the browser.
             _skill_state_changed = False
@@ -3475,6 +3604,12 @@ def run_tool_loop(agent: Dict[str, Any],
                     if fn and not any(t.get('function', {}).get('name') == fn for t in tools):
                         tools.append({"type": "function", "function": td['function']})
                         injected_fns.append(fn)
+                if READER in injected_fns:
+                    _pages = None
+                if _exposure and _exposure.loader_name in injected_fns:
+                    # A newly loaded skill owns this name. Yield to it and
+                    # expose the ordinary catalog rather than shadow its tool.
+                    _exposure = None
                 if loaded_sid and injected_fns:
                     _loaded_lazy_skills[loaded_sid] = injected_fns
                     session_skill_tools.setdefault(session_id, {})[loaded_sid] = [
@@ -3497,6 +3632,8 @@ def run_tool_loop(agent: Dict[str, Any],
                 loaded_sid = tool_result.get('id', '')
                 if loaded_sid:
                     _skill_system_mds[loaded_sid] = tool_result['system_md']
+                    if _exposure:
+                        _exposure.observe_message({'role': 'system', 'content': tool_result['system_md']})
                     session_skill_mds.setdefault(session_id, {})[loaded_sid] = tool_result['system_md']
                     _skill_state_changed = True
                     event_stream.emit('evonic:agent-state-changed', {'agent_id': agent_id, 'session_id': session_id})
@@ -3528,7 +3665,7 @@ def run_tool_loop(agent: Dict[str, Any],
                 event_stream.emit('evonic:agent-state-changed', {'agent_id': agent_id, 'session_id': session_id})
 
             # ── Layer B: Tool Result Scanner (post-execution injection scan) ──
-            _SCAN_RESULT_TOOLS = frozenset({'read_file', 'bash', 'runpy'})
+            _SCAN_RESULT_TOOLS = frozenset({'read_file', 'bash', 'runpy', READER})
             _already_blocked = isinstance(tool_result, dict) and 'blocked_by' in tool_result
             if fn_name in _SCAN_RESULT_TOOLS and not _already_blocked:
                 _inj_cfg_b = _agent_ig_config
@@ -3540,8 +3677,14 @@ def run_tool_loop(agent: Dict[str, Any],
                     elif isinstance(tool_result, str):
                         _result_text = tool_result
                     if _result_text:
-                        # Only scan first 2000 chars for performance
+                        # Include the visible tail of large previews. A retrieved
+                        # page is bounded, so inspect the complete returned slice.
                         _scan_text = _result_text[:2000]
+                        if fn_name == READER:
+                            _scan_text = _result_text
+                        elif (_pages is not None and isinstance(_result_text, str)
+                              and len(_result_text) > 4000 and fn_name in ('bash', 'runpy')):
+                            _scan_text += '\n' + _result_text[-900:]
                         from backend.tools.injection_guard import _detect_injection as _det_inj_b
                         _inj, _sev, _rule, _score, _reason = _det_inj_b(_scan_text)
                         if _inj:
@@ -3584,6 +3727,22 @@ def run_tool_loop(agent: Dict[str, Any],
                 except Exception:
                     _logger.warning("Could not store images returned by %r", fn_name, exc_info=True)
 
+            # --- Secret redaction ---
+            # Credential-shaped values (passwords, tokens, API keys, PEM blocks,
+            # URL credentials, provider token prefixes) are replaced with
+            # [REDACTED] before serialization, so the LLM context, DB, chatlog,
+            # and UI timeline all receive the redacted result.  Fail-open: an
+            # unexpected error passes the original through (same style as the
+            # base64 filter below).
+            _page_safe = True
+            try:
+                from backend.services.secret_redaction import redact_obj
+                tool_result = redact_obj(tool_result)
+            except Exception:
+                _page_safe = False
+                _logger.warning("secret_redaction failed for %r — passing through",
+                                fn_name, exc_info=True)
+
             # Serialize tool result for LLM (always valid JSON when possible)
             try:
                 result_str = json.dumps(tool_result)
@@ -3596,13 +3755,12 @@ def run_tool_loop(agent: Dict[str, Any],
                 _exit_code = tool_result.get('exit_code', 0)
 
             # --- RTK split-path compression ---
-            _rtk_failed = False
             try:
                 _cmd = _extract_command(fn_name, args)
                 compressed_str = _get_rtk_registry().compress(_cmd, _exit_code, result_str)
             except Exception:
                 _logger.warning("RTK compression failed for %r — falling back to truncation", fn_name, exc_info=True)
-                _rtk_failed = True
+                _page_safe = False
                 compressed_str = result_str
 
             # --- Base64 blob filtering ---
@@ -3621,23 +3779,11 @@ def run_tool_loop(agent: Dict[str, Any],
                         fn_name, _before_b64 - _after_b64,
                     )
             except Exception:
+                _page_safe = False
                 _logger.warning(
                     "base64_filter failed for %r — skipping",
                     fn_name, exc_info=True,
                 )
-
-            # --- Hard truncation safety net ---
-            # Runs even when RTK succeeded but returned uncompressed oversized
-            # output (e.g. no filter matched).  This is the final backstop
-            # against sending multi-megabyte tool outputs to the LLM and
-            # triggering "Conversation is too long" errors.
-            if len(compressed_str) > MAX_TOOL_RESULT_CHARS:
-                remaining = len(compressed_str) - MAX_TOOL_RESULT_CHARS
-                compressed_str = (compressed_str[:MAX_TOOL_RESULT_CHARS] +
-                                  f"\n...[truncated — {remaining} chars omitted]")
-                if not _rtk_failed:
-                    _logger.info("Hard-truncated %r output: %d -> %d chars (RTK returned uncompressed)", 
-                                 fn_name, len(result_str), MAX_TOOL_RESULT_CHARS)
 
             # Structured result for timeline/UI — always full data, never truncated
             if isinstance(tool_result, dict):
@@ -3649,6 +3795,7 @@ def run_tool_loop(agent: Dict[str, Any],
             else:
                 result_dict = {"data": result_str}
 
+            completion_guard.observe(fn_name, args, tool_result)
             has_error = isinstance(tool_result, dict) and ('error' in tool_result or tool_result.get('status') == 'error')
 
             _tool_errors = _tool_errors or has_error
@@ -3684,6 +3831,7 @@ def run_tool_loop(agent: Dict[str, Any],
                 'tool_result': result_dict, 'has_error': has_error,
                 'safety': _safety_info or None,
                 'approval': _approval_info,
+                **({'bash_cwd': bash_cwd} if bash_cwd else {}),
             })
 
             from backend.plugin_manager import run_tool_result_gates
@@ -3746,11 +3894,17 @@ def run_tool_loop(agent: Dict[str, Any],
             chatlog.append({'type': 'tool_output', 'session_id': session_id,
                             'content': result_str, 'tool_call_id': _tc['id'], 'error': has_error,
                             'function': fn_name, **_timeline_extra})
-            # LLM messages get COMPRESSED content (token savings)
+            # Create references only after all gates have accepted this result.
+            # Reserve a read and a final answer. Never page an error or a page.
+            _store = (_pages if _pages is not None and _page_safe and not _approval_info
+                      and _iteration < max_tool_iterations - 2 and can_page(tool_result)
+                      and _reader_allowed() else None)
+            _model_result = render_output(compressed_str, fn_name, _store, MAX_TOOL_RESULT_CHARS,
+                                          filtered_text=compressed_str != result_str)
             messages.append({
                 "role": "tool",
                 "tool_call_id": _tc['id'],
-                "content": compressed_str
+                "content": _model_result
             })
 
             # Sliding-window tool+args loop detection (window=10, threshold=5).
@@ -3862,8 +4016,6 @@ def run_tool_loop(agent: Dict[str, Any],
             })
             _iters_since_task_update = 0
 
-        # Tool calls executed successfully — reset continuation nudge counter
-        _continuation_nudge_count = 0
         # Reset quality monitor correction counter on successful tool-execution turn
         _quality_monitor.reset()
 

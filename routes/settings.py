@@ -9,6 +9,8 @@ from typing import Dict, Any
 from flask import Blueprint, render_template, jsonify, request, Response, stream_with_context
 
 from backend.audit_logger import audit
+from backend.channels.whatsapp_group_reply import AGENT_GROUP_RULE, LEGACY_CHANNEL_RULE, add_group_reply_warnings
+from backend.channels.attachment_protection import MEDIA_LIMITS, media_limits
 from backend import default_model_chain as _default_chain
 import config
 from models.boolean import FALSE_VALUES, TRUE_VALUES
@@ -70,7 +72,7 @@ def _decim_settings_public(settings) -> Dict[str, Any]:
 @settings_bp.route('/system')
 def settings():
     """System page - manage tests"""
-    return render_template('settings.html')
+    return render_template('settings.html', attachment_limits=MEDIA_LIMITS)
 
 
 @settings_bp.route('/system/safety')
@@ -1091,6 +1093,7 @@ def api_get_general_settings():
             'kb_organizer_nightly_time',
             os.getenv('EVOMEM_KB_ORGANIZER_NIGHTLY_TIME', '03:00'),
         ),
+        **media_limits(db),
         # ── WhatsApp Safe Delivery (global) ──
         'whatsapp_safe_delivery_enabled': db.get_setting('whatsapp_safe_delivery_enabled',
                                                          '1' if config.WHATSAPP_SAFE_DELIVERY_ENABLED else '0') == '1',
@@ -1283,7 +1286,19 @@ def api_batch_save():
         except (ValueError, TypeError) as e:
             errors.append(f'message_wrapper_enabled: {e}')
 
-    # ── WhatsApp Safe Delivery (global) ──
+    # Incoming attachments across WhatsApp, Telegram and Discord.
+    for key, spec in MEDIA_LIMITS.items():
+        if key in settings:
+            try:
+                value = spec.parse(settings[key])
+            except ValueError as exc:
+                errors.append(f'{key}: {exc}')
+                continue
+            old = db.get_setting(key, str(spec.default))
+            db.set_setting(key, str(value))
+            _audit_setting_change(key, old, value)
+            results[key] = value
+
     _whatsapp_bool_keys = ('whatsapp_safe_delivery_enabled', 'whatsapp_natural_formatting_enabled')
     for key in _whatsapp_bool_keys:
         if key in settings:
@@ -1832,6 +1847,7 @@ def api_list_shared_channels():
     from backend.channels.registry import channel_manager
     db.cleanup_expired_inbox_entries(_shared_inbox_retention_hours())
     channels = db.get_shared_channels()
+    add_group_reply_warnings(channels, db, channel_manager)
     for ch in channels:
         ch['running'] = channel_manager.is_running(ch['id'])
         ch['bridge_status'] = None
@@ -1851,6 +1867,8 @@ def api_create_shared_channel():
     from backend.channels.registry import channel_manager
     data = request.get_json() or {}
     name = (data.get('name') or 'Shared WhatsApp').strip()
+    if LEGACY_CHANNEL_RULE in data or AGENT_GROUP_RULE in data:
+        return jsonify({'error': 'Configure WhatsApp group mentions on the agent.'}), 400
     # UNIQUE(agent_id, name) treats NULLs as distinct — enforce app-side
     if any(c.get('name') == name for c in db.get_shared_channels()):
         return jsonify({'error': f"Shared channel '{name}' already exists"}), 409
@@ -1879,14 +1897,16 @@ def api_update_shared_channel(channel_id):
     if not channel:
         return jsonify({'error': 'Shared channel not found'}), 404
     data = request.get_json() or {}
-    access, error = _validate_shared_access_config(channel, data)
-    if error:
-        return error
     updates = {k: v for k, v in data.items() if k in ('name', 'enabled')}
+    changes = {}
     if 'access_mode' in data or 'default_agent_id' in data:
-        config = dict(channel.get('config') or {})
-        config.update(access)
-        updates['config'] = config
+        changes, error = _validate_shared_access_config(channel, data)
+        if error:
+            return error
+    if LEGACY_CHANNEL_RULE in data or AGENT_GROUP_RULE in data:
+        return jsonify({'error': 'Configure WhatsApp group mentions on the agent.'}), 400
+    if changes:
+        updates['config'] = {**(channel.get('config') or {}), **changes}
     if updates:
         db.update_channel(channel_id, updates)
     if 'enabled' in data:

@@ -9,22 +9,9 @@ Default checkers:
   1. HeuristicSafetyChecker (built-in system patterns)
   2. CustomRuleChecker (user-defined DB rules)
 
-Decim Safety (a provider-agnostic *decision model* layer) is layered on top:
-
-* ``check_deterministic()`` runs only the deterministic checkers and preserves
-  exact score aggregation and threshold mapping — unchanged HMADS behaviour.
-* ``check()`` keeps its legacy signature and — when Decim Safety is enabled and
-  in scope — resolves a model decision:
-
-  - ``shadow``  → deterministic HMADS still governs execution; the model only
-    provides comparison evidence (and mandatory telemetry).
-  - ``enforce`` → the model is consulted first and a valid, confident decision
-    governs the public verdict (allow→safe, review→requires_approval,
-    block→dangerous) without running HMADS.  Any unusable answer falls back to
-    the exact deterministic result with sanitized metadata.
-
-No provider failure can escape this module: a broken adapter degrades to the
-deterministic pipeline.
+For Bash and Python a configured Command Guard replaces both model voters.
+HMADS still runs concurrently and sets the minimum severity except for verified
+SSH false positives. Without a configured guard the legacy DMSS paths remain.
 
 Usage:
     from backend.tools.lib.safety_pipeline import get_safety_pipeline
@@ -34,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import logging
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -229,19 +217,9 @@ class SafetyPipeline:
     def check(self, code: str, tool_type: str = "python",
               agent_context: dict[str, Any] | None = None,
               decim_settings: Any = None) -> dict:
-        """HMADS, DMSS and the SSH guard run in parallel and vote on one verdict.
-
-        Enforce mode: a DMSS answer at or above ``minimum_confidence`` wins
-        outright (HMADS then only counts through the opt-in ``hmads_floor``); a
-        less confident answer is a vote and the stricter of it and HMADS wins;
-        an unusable DMSS leaves HMADS in charge.  The ``safety.ssh_guard`` profile can
-        raise any verdict to approval, and when it is confident that nothing in
-        ``~/.ssh`` is touched, it removes HMADS's SSH matches from the vote.
-        Shadow mode: HMADS governs and the model is only recorded.
-        """
+        """Run deterministic checks and at most one configured classifier."""
         voters = self._gather(code, tool_type, agent_context, decim_settings)
         result, record = self._decide(code, tool_type, agent_context, voters)
-        result = _raise_for_ssh_guard(result, voters.guard)
         if record is not None:
             record(result)
         return result
@@ -250,30 +228,28 @@ class SafetyPipeline:
     # Parallel gather
     # ------------------------------------------------------------------
     def _gather(self, code, tool_type, agent_context, decim_settings) -> "_Voters":
-        """Start HMADS, the command-DMSS call and the SSH guard together."""
-        profile = self._safety_command_profile()
+        from backend import command_guard
+        guard = self._command_guard_profile() if tool_type in SCOPED_TOOL_TYPES else None
+        profile = guard or self._safety_command_profile()
         settings = None
-        if profile is None:
+        if guard or profile is None:
             settings = decim_settings if decim_settings is not None else self._load_settings()
         legacy = (profile is None and settings is not None and settings.enabled
                   and settings.mode != "off" and tool_type in SCOPED_TOOL_TYPES)
-        if profile is not None:
-            threshold = float(profile.get("minimum_confidence", _DEFAULT_CONFIDENCE))
-        elif settings is not None:
-            threshold = float(settings.minimum_confidence)
-        else:
-            threshold = _DEFAULT_CONFIDENCE
 
         jobs: dict[str, Any] = {"det": lambda: self._timed_deterministic(code, tool_type, agent_context)}
-        if profile is not None:
+        if guard:
+            from models.db import db
+            threshold = max(_DEFAULT_CONFIDENCE, float(guard.get("minimum_confidence", 0.0)))
+            jobs["cmd"] = lambda: command_guard.evaluate(
+                db, guard, code, tool_type, agent_context or {}, threshold)
+        elif profile is not None:
             jobs["cmd"] = lambda: self._run_safety_command_profile(code, tool_type, agent_context)
         elif legacy:
             def _legacy():
                 resolver = self._decim_resolver or self._get_resolver()
                 return resolver.resolve(code, tool_type, agent_context, settings)
             jobs["cmd"] = _legacy
-        if tool_type in SCOPED_TOOL_TYPES:
-            jobs["guard"] = lambda: self._run_ssh_guard(code, tool_type)
 
         def _run(job):
             started = time.perf_counter()
@@ -290,37 +266,35 @@ class SafetyPipeline:
         if det_error is not None:
             raise det_error
         cmd, cmd_error, cmd_ms = done.get("cmd", (None, None, 0))
-        guard, guard_error, _ = done.get("guard", (None, None, 0))
-        if guard_error is not None:
-            logger.debug("SSH guard unavailable; abstaining", exc_info=guard_error)
         if cmd_error is not None and profile is not None:
-            logger.warning("safety.command profile failed; abstaining", exc_info=cmd_error)
+            logger.warning("Safety profile failed; abstaining", exc_info=cmd_error)
         return _Voters(det=det, profile=profile, settings=settings, legacy=legacy,
-                       cmd=cmd, cmd_error=cmd_error, cmd_ms=cmd_ms, guard=guard,
-                       threshold=threshold)
+                       cmd=cmd, cmd_error=cmd_error, cmd_ms=cmd_ms)
 
-    def _run_ssh_guard(self, code: str, tool_type: str) -> "_GuardVote | None":
-        from backend.agent_decisions import get_builtin_decision_runner, ssh_guard_input
-        decision = get_builtin_decision_runner().decide_detailed(
-            "safety.ssh_guard", ssh_guard_input(code, tool_type), confidence_floor=0.0)
-        if decision is None:
-            return None
-        flagged = [key for key in ("reads_ssh", "overwrite_ssh") if decision.values.get(key) is True]
-        return _GuardVote(flagged=flagged, confidence=decision.confidence)
+    def _command_guard_profile(self):
+        from backend.command_guard import KEY
+        from models.db import db
+        try:
+            profile = db.get_decision_profile(KEY)
+            if (profile and profile.get("enabled") and profile.get("mode") in {"shadow", "enforce"}
+                    and (profile.get("primary_model_id") or db.get_default_decision_model_ids())):
+                return profile
+        except Exception:
+            logger.warning("Command Guard configuration unavailable", exc_info=True)
+        return None
 
-    # ------------------------------------------------------------------
-    # Decide
-    # ------------------------------------------------------------------
     def _decide(self, code, tool_type, agent_context, voters: "_Voters"):
-        """Combine the voters. Returns ``(result, record)``; ``record(final)``
-        writes telemetry for the final verdict (after the SSH guard has acted)."""
-        det = voters.det
-        guard = voters.guard
-        # A confident "nothing in ~/.ssh is touched" outvotes HMADS's SSH matches.
-        hmads = (_without_ssh_matches(det, code)
-                 if guard is not None and not guard.flagged and guard.confident(voters.threshold)
-                 else det)
+        from backend.command_guard import KEY, GuardOutcome
+        hmads = voters.det
+        if voters.profile and voters.profile.get("profile_key") == KEY:
+            outcome = voters.cmd or GuardOutcome(True, voters.profile["mode"], fallback_reason="runtime_error")
+            result = _command_guard_verdict(
+                code, tool_type, hmads, outcome, getattr(voters.settings, "minimum_confidence", 0.0))
 
+            def record(final):
+                self._record_profile_outcome(code, tool_type, agent_context, hmads, outcome,
+                                             final, voters.cmd_ms, settings=voters.settings)
+            return result, record
         if voters.profile is not None:
             return self._decide_profile(code, tool_type, agent_context, voters, hmads)
         if not voters.legacy:
@@ -359,7 +333,7 @@ class SafetyPipeline:
                 if floor_settings is not None and getattr(floor_settings, "hmads_floor", False):
                     result = _apply_hmads_floor(result, hmads)
             else:
-                result = _vote(model, hmads, metadata)
+                result = _vote(model, hmads, metadata, code=code, tool_type=tool_type)
         else:
             source = "deterministic_fallback" if outcome.decision is None else "deterministic_shadow"
             result = dict(hmads)
@@ -458,7 +432,7 @@ class SafetyPipeline:
             if getattr(settings, "hmads_floor", False):
                 result = _apply_hmads_floor(result, hmads)
         else:
-            result = _vote(model, hmads, metadata)
+            result = _vote(model, hmads, metadata, code=code, tool_type=tool_type)
         return result, record_decision(None)
 
     # ------------------------------------------------------------------
@@ -493,8 +467,8 @@ class SafetyPipeline:
         return deterministic
 
     def _record_profile_outcome(self, code, tool_type, agent_context, deterministic,
-                                outcome, result, dmss_ms) -> None:
-        """Record a ``safety.command`` attempt with both the HMADS and DMSS output.
+                                outcome, result, dmss_ms, *, settings=None) -> None:
+        """Record a command profile attempt with both the HMADS and DMSS output.
 
         Without this the profile path left no row for allowed commands, and a
         refusal surfaced only through ``record_refusal`` labelled as HMADS with
@@ -506,7 +480,7 @@ class SafetyPipeline:
         from dataclasses import replace
         from backend.tools.lib.decim_safety import DecimSettings
 
-        settings = self._load_settings() or DecimSettings()
+        settings = settings or self._load_settings() or DecimSettings()
         settings = replace(settings, enabled=True, mode=outcome.mode)
         event_id = self._record(settings, code, tool_type, agent_context, deterministic,
                                 model_decision=outcome.decision, confidence=outcome.confidence,
@@ -515,7 +489,8 @@ class SafetyPipeline:
                                 decision_source=result["decision_source"],
                                 correlation_id=outcome.correlation_id,
                                 provider_key=outcome.provider_key, model_id=outcome.model_id,
-                                final_level=result["level"])
+                                final_level=result["level"],
+                                decision_details=result.get("decision_details"))
         if event_id:
             result["decim_safety"]["event_id"] = event_id
 
@@ -581,7 +556,7 @@ class SafetyPipeline:
     def _record(self, settings, code, tool_type, agent_context, deterministic, *,
                 model_decision, confidence, latency_ms, fallback_reason,
                 decision_source, correlation_id=None, provider_key=None,
-                model_id=None, policy_version=None, final_level=None) -> str | None:
+                model_id=None, policy_version=None, final_level=None, decision_details=None) -> str | None:
         """Best-effort telemetry recording; never affects execution safety.
 
         ``shadow`` always records; ``enforce`` records allowed executions only
@@ -620,6 +595,7 @@ class SafetyPipeline:
                 correlation_id=correlation_id,
                 final_level=final_level,
                 hmads_duration_ms=deterministic.get("hmads_duration_ms"),
+                decision_details=decision_details,
             )
             if event_id:
                 logger.info("%s recorded=true event_id=%s", audit, event_id)
@@ -634,13 +610,13 @@ class SafetyPipeline:
 
 # Confidence at or above which a model answer is final when no setting says otherwise.
 _DEFAULT_CONFIDENCE = 0.90
-# HMADS categories the safety.ssh_guard profile speaks for.
+# HMADS categories the credential indicator covers.
 _SSH_CATEGORIES = frozenset({"ssh_access", "ssh_key"})
 
 
 @dataclass(frozen=True)
 class _GuardVote:
-    """The safety.ssh_guard answer: which measures were true, and how sure the model was."""
+    """The credential subset of the Command Guard answer: which measures were true, and how sure the model was."""
 
     flagged: list
     confidence: float | None = None
@@ -660,8 +636,6 @@ class _Voters:
     cmd: Any = None
     cmd_error: Exception | None = None
     cmd_ms: int = 0
-    guard: _GuardVote | None = None
-    threshold: float = _DEFAULT_CONFIDENCE
 
 
 def _without_ssh_matches(det: dict, code: str = "") -> dict:
@@ -692,13 +666,18 @@ def _without_ssh_matches(det: dict, code: str = "") -> dict:
     return out
 
 
-def _vote(model: dict, hmads: dict, metadata: dict) -> dict:
-    """A model answer below the confidence bar against HMADS: the stricter wins.
+def _vote(model: dict, hmads: dict, metadata: dict, *, code="", tool_type="") -> dict:
+    """Below the confidence bar, prefer the stricter verdict except for verified read-only checks.
 
     A tie goes to HMADS, whose verdict carries the specific reasons and the
     approval details.
     """
     model_level, hmads_level = model.get("level", "safe"), hmads.get("level", "safe")
+    if (metadata.get("model_decision") == "review" and metadata.get("model_confidence") is not None
+            and _clean_read_only(code, tool_type, hmads)):
+        return {**hmads, "decision_source": "vote",
+                "decim_safety": {**metadata, "decision_source": "vote", "low_confidence_review_ignored": True,
+                                 "model_level": model_level, "hmads_level": hmads_level}}
     hmads_wins = _LEVEL_RANK.get(hmads_level, 0) >= _LEVEL_RANK.get(model_level, 0)
     result = dict(hmads if hmads_wins else model)
     result["decision_source"] = "vote"
@@ -710,8 +689,172 @@ def _vote(model: dict, hmads: dict, metadata: dict) -> dict:
     return result
 
 
-def _raise_for_ssh_guard(result: dict, guard: "_GuardVote | None") -> dict:
-    """Raise a verdict to approval when safety.ssh_guard saw a read or overwrite in ~/.ssh.
+# A negative answer now covers several kinds of credentials. Restrict the
+# SSH exception to a single literal path, without expansion or redirection.
+_SSH_PATH = r"~?/\.ssh(?:/[\w.-]+)*/*"
+_SHELL_PATH_ONLY = re.compile(r"(?:echo|ls|test[ \t]+-[fe])[ \t]+" + _SSH_PATH)
+_PYTHON_PATH_ONLY = re.compile(r"""print\(\s*(['"])""" + _SSH_PATH + r"\1\s*\)")
+
+
+# Require a known read-only operation in every stage. Filters read stdin
+# only, and the only permitted redirection discards stderr.
+_READ_ONLY_BASH = re.compile(
+    r"(?:ls(?:[ \t]+-[alAh1]+)*(?:[ \t]+(?:--[ \t]+)?[./\w][./\w-]*)?"
+    r"|pwd|whoami|id|uname(?:[ \t]+-[asrm]+)?"
+    r"|git[ \t]+status(?:[ \t]+(?:--short|--branch|--porcelain|-sb|-s))*"
+    r"|echo[ \t]+[\w./-]+)"
+    r"(?:[ \t]+2>/dev/null)?"
+    r"(?:[ \t]*\|[ \t]*(?:head|tail)(?:[ \t]+-(?:n[ \t]*)?[0-9]+)?)?"
+)
+_SEPARATOR = re.compile(r"""echo[ \t]+(?:[-=]+|"[-=]+"|'[-=]+')""")
+
+
+def _clean_read_only(code: str, tool_type: str, hmads: dict) -> bool:
+    if (hmads["level"] != "safe" or hmads.get("score") != 0
+            or hmads.get("matched_patterns") or hmads.get("blocked_patterns")):
+        return False
+    if tool_type == "python":
+        from backend.tools.lib.heuristic_safety import is_literal_output
+        return is_literal_output(code)
+    if tool_type != "bash":
+        return False
+    parts = [part.strip(" \t") for part in re.split(r";|&&", code.strip(" \t\n"))]
+    return all(_READ_ONLY_BASH.fullmatch(part) or (0 < i < len(parts) - 1 and _SEPARATOR.fullmatch(part))
+               for i, part in enumerate(parts))
+
+
+def _command_guard_verdict(code, tool_type, hmads, outcome, minimum_confidence=0.0):
+    """A guard may escalate any verdict. Only the credential indicator can clear SSH rules."""
+    from backend.command_guard import KEY, CREDENTIALS
+    meta = {"profile_key": KEY, "profile_mode": outcome.mode, "attempted": outcome.attempted,
+            "accepted": outcome.decision is not None, "fallback_reason": outcome.fallback_reason,
+            "model_decision": outcome.decision, "model_confidence": outcome.confidence,
+            "model_id": outcome.model_id, "provider_key": outcome.provider_key,
+            "model_latency_ms": outcome.latency_ms, "command_guard": list(outcome.flagged)}
+    details = {"indicators": [
+        {"key": k, "flagged": value, "confidence": confidence}
+        for k, value, confidence in outcome.indicators
+    ]}
+    shadow = outcome.mode == "shadow"
+    withheld = {"payload_too_large": "Command exceeds the inspection limit.",
+                "secret_detected": "Command contains credential-like text withheld from the model."}
+    manual = withheld.get(outcome.fallback_reason)
+    # Resolve only closed, supported request forms. A missed model flag must
+    # never turn an unregistered destination into a trusted one.
+    from backend.trusted_destinations import inspect_request, trusted
+    detected = guarded_code = None
+    verified = False
+    low_review = (outcome.decision == "review" and outcome.confidence is not None
+                  and 0 <= outcome.confidence < minimum_confidence)
+    if not shadow and not manual and ("curl" in code or "requests" in code or "urllib" in code):
+        detected, guarded_code = inspect_request(code, tool_type)
+        if detected and outcome.fallback_reason:
+            manual = "Command Guard could not verify this authentication request."
+    if shadow or (outcome.fallback_reason and not manual):
+        source = "deterministic_shadow" if shadow else "deterministic_fallback"
+    else:
+        path_only = _SHELL_PATH_ONLY if tool_type == "bash" else _PYTHON_PATH_ONLY
+        if outcome.ssh_clear and path_only.fullmatch(code.strip()):
+            original = hmads
+            hmads = _without_ssh_matches(hmads, code)
+            # Retain custom rules even if their category or description
+            # overlaps a built-in SSH finding.
+            user_rules = original.get("user_rules")
+            if user_rules and _LEVEL_RANK[user_rules["level"]] > _LEVEL_RANK[hmads["level"]]:
+                hmads = {**hmads, **user_rules}
+        source = "guard_floor" if hmads["level"] != "safe" else "command_guard"
+        flags = outcome.flagged
+        candidate = None
+        if (detected and flags in ((), (CREDENTIALS,)) and not outcome.confirmed_blocks
+                and not manual and (outcome.decision == "allow" or low_review)
+                and hmads["level"] in {"safe", "warning"}):
+            flags = (CREDENTIALS,)
+            if not outcome.credential_block_policy:
+                candidate = detected
+                verified = trusted(candidate)
+                details["authentication"] = {**candidate, "trusted": verified}
+                if verified:
+                    flags = ()
+                    if guarded_code:
+                        hmads = {**hmads, "_guarded_code": guarded_code}
+        if CREDENTIALS in flags:
+            hmads = _raise_for_credential_guard(hmads, _GuardVote([CREDENTIALS], outcome.credential_confidence))
+            if hmads.get("decision_source") == "command_guard":
+                source = "command_guard"
+        block = outcome.confirmed_blocks or (outcome.decision == "block" and outcome.confident)
+        review = manual or flags or outcome.decision in {"review", "block"}
+        # Use the Safety page threshold for standalone reviews. The profile
+        # still controls confident blocks and SSH clearance.
+        # Only verified authentication can consume a credential flag. Preserve
+        # the raw classifier fields and all independent HMADS findings.
+        if (low_review and not flags and not manual and not block
+                and (verified or _clean_read_only(code, tool_type, hmads))):
+            review = False
+            source = "guard_floor"
+            meta["low_confidence_review_ignored"] = True
+            meta["minimum_confidence"] = minimum_confidence
+            details["hmads_fallback"] = "trusted_authentication" if verified else "read_only"
+            details["minimum_confidence"] = minimum_confidence
+        target = "dangerous" if block else "requires_approval" if review else "safe"
+        if _LEVEL_RANK[target] > _LEVEL_RANK[hmads["level"]]:
+            source = "command_guard"
+            verdict = _model_verdict("block" if block else "review", source, meta,
+                                     "Command Guard", "command_guard")
+            verdict["score"] = max(verdict["score"], hmads.get("score", 0))
+            for key in ("blocked_patterns", "reasons"):
+                verdict[key] = list(hmads.get(key) or []) + verdict[key]
+            hmads = {**hmads, **verdict}
+        extra = [k for k in outcome.flagged if k != CREDENTIALS]
+        if extra or manual:
+            reason = (manual or
+                      "Command Guard detected " + ", ".join(k.replace("_", " ") for k in extra) + ".")
+            hmads = {**hmads, "reasons": [*hmads.get("reasons", []), reason],
+                     "blocked_patterns": list(dict.fromkeys([*hmads.get("blocked_patterns", []), *extra]))}
+            if hmads.get("requires_approval"):
+                info = hmads.get("approval_info") or {}
+                hmads["approval_info"] = {
+                    **info, "description": (info.get("description", "") + " " + reason).strip(),
+                    "categories": list(dict.fromkeys([*info.get("categories", []), *extra])),
+                }
+        if hmads["level"] == "requires_approval":
+            reasons = []
+            if source == "guard_floor":
+                reasons.append("HMADS requires approval for " + (", ".join(hmads.get("blocked_patterns") or []) or "the combined rule score") + ".")
+            if manual:
+                reasons.append(manual)
+            if candidate:
+                if "targets" in candidate:
+                    reasons.append("Every destination and credential pair must be trusted. Check Trusted Destinations in Safety.")
+                elif not verified:
+                    reasons.append(f"{candidate['origin']} is not trusted for {candidate['credential']} authentication.")
+                    hmads["approval_info"] = {**(hmads.get("approval_info") or {}), "trust_candidate": candidate}
+            elif flags:
+                if detected and outcome.credential_block_policy:
+                    reasons.append("Credential access is restricted by the Command Guard policy.")
+                else:
+                    reasons.append("Command Guard flagged " + ", ".join(k.replace("_", " ") for k in flags) + ".")
+            if outcome.decision == "review":
+                reasons.append("The decision model requested manual review.")
+                if outcome.confidence is not None and outcome.confidence < minimum_confidence:
+                    if candidate:
+                        reasons.append("The trusted authentication exception does not apply.")
+                    elif outcome.flagged:
+                        reasons.append("Flagged risks require review even at low model confidence.")
+                    else:
+                        reasons.append("The command could not be verified as read-only.")
+            elif outcome.decision == "block":
+                reasons.append("Model confidence was too low to enforce a block.")
+            if reasons:
+                details["reason"] = " ".join(reasons)
+                if candidate:
+                    hmads["reasons"] = reasons
+                    hmads["approval_info"]["description"] = details["reason"]
+    return {**hmads, "decision_details": details, "decision_source": source,
+            "decim_safety": {**(hmads.get("decim_safety") or {}), **meta, "decision_source": source}}
+
+
+def _raise_for_credential_guard(result: dict, guard: "_GuardVote | None") -> dict:
+    """Raise a verdict to approval when Command Guard detected access to credentials.
 
     Applies at any confidence (a hesitant "yes" still asks the user) and never
     lowers a verdict that already needs approval or is blocked.
@@ -719,25 +862,23 @@ def _raise_for_ssh_guard(result: dict, guard: "_GuardVote | None") -> dict:
     if guard is None or not guard.flagged \
             or _LEVEL_RANK.get(result.get("level"), 0) >= _LEVEL_RANK["requires_approval"]:
         return result
-    what = " and ".join({"reads_ssh": "read", "overwrite_ssh": "overwrite"}[k] for k in guard.flagged)
-    info = _generate_approval_info(["ssh_access"], 1)
+    info = _generate_approval_info(["credential_access"], 1)
     info.update({"risk_level": "high",
-                 "description": "This action touches SSH keys or configuration, which may expose or replace private credentials."})
+                 "description": "This action may read or change SSH files, tokens or other credentials."})
     guarded = dict(result)
     guarded.update({
         "level": "requires_approval",
         "score": max(result.get("score", 0), 14),
-        "reasons": list(result.get("reasons") or []) + [f"Decision model detected an {what} of files in ~/.ssh."],
-        "blocked_patterns": list(result.get("blocked_patterns") or []) + ["ssh_access"],
+        "reasons": list(result.get("reasons") or []) + ["Command Guard detected a possible read or overwrite of SSH files or other credentials."],
+        "blocked_patterns": list(result.get("blocked_patterns") or []) + ["credential_access"],
         "requires_approval": True,
         "approval_info": info,
-        "decision_source": "ssh_guard",
-        "decim_safety": {**(result.get("decim_safety") or {}), "decision_source": "ssh_guard",
-                         "ssh_guard": list(guard.flagged), "ssh_guard_confidence": guard.confidence,
+        "decision_source": "command_guard",
+        "decim_safety": {**(result.get("decim_safety") or {}), "decision_source": "command_guard",
+                         "credential_confidence": guard.confidence,
                          "model_level": result.get("level")},
     })
-    logger.warning("[safety_pipeline] SSH guard raised %s -> requires_approval (%s)",
-                   result.get("level"), what)
+    logger.warning("[safety_pipeline] Credential guard raised %s -> requires_approval", result.get("level"))
     return guarded
 
 
@@ -849,7 +990,7 @@ def verdict_provenance(safety: dict | None) -> dict:
         source, mode = "rules", "shadow"
     elif decision_source == "deterministic_fallback":
         source, mode = "rules", "fallback"
-    elif decision_source == "ssh_guard":
+    elif decision_source in {"ssh_guard", "command_guard"}:
         source, mode = "guard", "enforce"
     elif decision_source == "vote":
         # HMADS and a less-than-confident DMSS answer disagreed or agreed; the

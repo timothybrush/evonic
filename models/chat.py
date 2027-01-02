@@ -1,5 +1,7 @@
+import heapq
 import json
 import os
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -363,6 +365,52 @@ class AgentChatDB:
                 conn.commit()
                 return slug
 
+    def personal_activity_times(self, session_id, uid, channel, since, until):
+        """Classify locally so only times and event kinds leave this conversation."""
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT m.created_at, m.role, m.metadata
+                FROM chat_messages m JOIN chat_sessions s ON m.session_id = s.id
+                WHERE s.id = ? AND s.external_user_id = ? AND s.channel_id IS ?
+                  AND s.archived = 0 AND m.role IN ('user', 'assistant')
+                  AND m.created_at >= ? AND m.created_at < ?
+                ORDER BY m.created_at, m.id
+            """, (session_id, uid, channel, since, until)).fetchall()
+        events = []
+        awaiting_response = False
+        previous_at = None
+        id_key = 'channel_message_id' if channel else 'client_message_id'
+        for at, role, raw in rows:
+            try:
+                meta = json.loads(raw or '{}')
+            except (ValueError, TypeError):
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            # A standalone assistant turn may be proactive even without a plugin marker.
+            current_at = datetime.fromisoformat(at)
+            proactive = role == 'assistant' and (
+                previous_at is None or current_at - previous_at >= timedelta(hours=1))
+            previous_at = current_at
+            if proactive or any(meta.get(k) for k in (
+                    'privnt_notify', 'privnt_lease', 'admin_takeover', 'no_memory', 'no_memory_turn',
+                    'agent_message', 'agent_reply', 'from_agent_id', 'scheduler',
+                    'notified_by_background_request', 'escalated_from_agent_session',
+                    'skip_escalation_consume')):
+                awaiting_response = True
+                kind = 'outbound'
+            elif role == 'user' and meta.get(id_key):
+                reply = any(k.startswith(('reply_to', 'quoted', 'callback', 'reaction',
+                                          'slash_command', 'bash_exec')) for k in meta)
+                # Older channel history lacks a reliable distinction between a quote and a new turn.
+                ambiguous = channel and meta.get('is_reply') is not False
+                kind = 'reply' if reply or ambiguous or meta.get('is_reply') or awaiting_response else 'human'
+                awaiting_response = False
+            else:
+                kind = 'activity'
+            events.append((at, kind))
+        return events
+
     def get_session_messages(self, session_id: str, limit: int = 50) -> List[Dict[str, Any]]:
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
@@ -455,19 +503,9 @@ class AgentChatDB:
             row = conn.execute(
                 "SELECT content FROM agent_state WHERE session_id = ?",
                 (self._AGENT_STATE_KEY,)).fetchone()
-            if row:
-                return row[0]
-            # One-time migration: promote the latest per-session state to global key
-            row = conn.execute(
-                "SELECT content FROM agent_state WHERE session_id != ? ORDER BY updated_at DESC LIMIT 1",
-                (self._AGENT_STATE_KEY,)).fetchone()
-            if row:
-                conn.execute(
-                    "INSERT OR REPLACE INTO agent_state (session_id, content, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
-                    (self._AGENT_STATE_KEY, row[0]))
-                conn.commit()
-                return row[0]
-        return None
+            # A legacy session row is private to that exact session. Never
+            # promote the most recent conversation to an agent-wide default.
+            return row[0] if row else None
 
     # -- Per-session state --
 
@@ -480,49 +518,21 @@ class AgentChatDB:
             conn.commit()
 
     def get_session_state(self, session_id: str) -> Optional[str]:
-        """Get session-level state for a specific session_id.
-
-        If no session_state exists yet, performs one-time migration from the
-        global agent_state (__agent__): copies mode/tasks/plan_file/states/auto_trivial
-        to session_state.
-        """
-        if not os.path.exists(self.db_path):
-            return None  # DB removed (e.g. destroyed ephemeral sub-agent)
+        """Read this session only, including pre-split rows with proven ownership."""
+        if not os.path.exists(self.db_path) or not session_id or session_id == self._AGENT_STATE_KEY:
+            return None
         with self._connect() as conn:
-            # Try session-specific state first
             row = conn.execute(
                 "SELECT content FROM session_state WHERE session_id = ?",
                 (session_id,)).fetchone()
             if row:
                 return row[0]
-
-            # One-time migration: copy per-session fields from global agent_state
-            row = conn.execute(
+            # A write will naturally persist the updated value in session_state.
+            # A global row may hold another session's plan or approval.
+            legacy = conn.execute(
                 "SELECT content FROM agent_state WHERE session_id = ?",
-                (self._AGENT_STATE_KEY,)).fetchone()
-            if row:
-                try:
-                    import json
-                    data = json.loads(row[0])
-                    # Extract only per-session fields
-                    session_data = {
-                        'mode': data.get('mode', 'plan'),
-                        'tasks': data.get('tasks', []),
-                        'next_task_id': data.get('next_task_id', 1),
-                        'plan_file': data.get('plan_file'),
-                        'states': data.get('states', {}),
-                        'auto_trivial': data.get('auto_trivial', False),
-                    }
-                    session_content = json.dumps(session_data)
-                    # Save to session_state
-                    conn.execute(
-                        "INSERT OR REPLACE INTO session_state (session_id, content, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)",
-                        (session_id, session_content))
-                    conn.commit()
-                    return session_content
-                except (json.JSONDecodeError, TypeError):
-                    pass
-        return None
+                (session_id,)).fetchone()
+            return legacy[0] if legacy else None
 
     # -- Tools lent to one session --
 
@@ -601,7 +611,8 @@ class AgentChatDB:
             cursor.execute("DELETE FROM chat_summaries WHERE session_id = ?", (session_id,))
             cursor.execute("DELETE FROM session_state WHERE session_id = ?", (session_id,))
             cursor.execute("DELETE FROM session_tool_grants WHERE session_id = ?", (session_id,))
-            # Do NOT delete agent_state — it is global per-agent, not per-session
+            cursor.execute("DELETE FROM agent_state WHERE session_id = ? AND session_id != ?",
+                           (session_id, self._AGENT_STATE_KEY))
             conn.commit()
 
     def clear_all(self):
@@ -611,6 +622,8 @@ class AgentChatDB:
             cursor.execute("DELETE FROM chat_messages")
             cursor.execute("DELETE FROM chat_summaries")
             cursor.execute("DELETE FROM session_tool_grants")
+            cursor.execute("DELETE FROM session_state")
+            cursor.execute("DELETE FROM agent_state WHERE session_id != ?", (self._AGENT_STATE_KEY,))
             cursor.execute("DELETE FROM chat_sessions")
             conn.commit()
 
@@ -1133,9 +1146,14 @@ class AgentChatDB:
                 (limit,))
             return [r[0] for r in cursor.fetchall()]
 
+    # Only the agent scratchpad is recorded under /tmp. Filter on read too,
+    # so expiry does not depend on another tool call or a scheduled cleanup.
+    _EXPIRED_DIR = "path GLOB '/tmp/*' AND last_used <= datetime('now', '-24 hours')"
+
     def touch_dirs(self, paths):
         """Count one more use of each directory in `paths`."""
         with self._connect() as conn:
+            conn.execute("DELETE FROM frequent_dirs WHERE " + self._EXPIRED_DIR)
             conn.executemany(
                 "INSERT INTO frequent_dirs (path) VALUES (?) "
                 "ON CONFLICT(path) DO UPDATE SET hits = hits + 1, "
@@ -1144,15 +1162,47 @@ class AgentChatDB:
             conn.commit()
 
     def get_frequent_dirs(self, query: str = '', limit: int = 15) -> List[Dict[str, Any]]:
-        """Most used directories first; `query` filters by substring of the path."""
+        """Prefer literal matches, falling back to ranked path tokens."""
+        query = (query or '').strip().casefold()
+        sql = ("SELECT path, hits, last_used FROM frequent_dirs WHERE NOT ("
+               + self._EXPIRED_DIR + ")")
         with self._connect() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT path, hits, last_used FROM frequent_dirs "
-                "WHERE path LIKE ? ORDER BY hits DESC, last_used DESC LIMIT ?",
-                (f"%{query}%", limit))
-            return [{'path': r[0], 'hits': r[1], 'last_used': r[2]}
-                    for r in cursor.fetchall()]
+            if not query:
+                rows = conn.execute(sql + " ORDER BY hits DESC, last_used DESC, path LIMIT ?",
+                                    (limit,)).fetchall()
+            else:
+                # Run the common literal search in SQLite. instr treats % and _
+                # literally, including in directory names.
+                rows = conn.execute(
+                    sql + " AND instr(lower(path), ?) > 0"
+                    " ORDER BY lower(path) = ? DESC,"
+                    " substr(lower(path), -length(?) - 1) = '/' || ? DESC,"
+                    " hits DESC, last_used DESC, path LIMIT ?",
+                    (query, query, query, query, limit)).fetchall()
+                if not rows:
+                    rows = self._rank_dir_tokens(conn, sql, query, limit)
+            return [{'path': r[0], 'hits': r[1], 'last_used': r[2]} for r in rows]
+
+    @staticmethod
+    def _rank_dir_tokens(conn, sql, query, limit):
+        """Score all eligible paths before limiting, keeping only the best K."""
+        ignored = {'path', 'paths', 'directory', 'directories', 'folder', 'folders'}
+        words = re.compile(r'[^\W_]+')
+        terms = set(words.findall(query)) - ignored
+        if not terms:
+            return []
+
+        def candidates():
+            for row in conn.execute(sql):
+                path = row[0].casefold()
+                matches = terms.intersection(words.findall(path))
+                if matches:
+                    name = path.rsplit('/', 1)[-1]
+                    score = (len(matches), len(matches.intersection(words.findall(name))),
+                             row[1], row[2], row[0])
+                    yield score, row
+
+        return [row for _, row in heapq.nlargest(limit, candidates(), key=lambda item: item[0])]
 
     def supersede_memory(self, old_memory_id: int, new_memory_id: int):
         """Mark old_memory_id as superseded by new_memory_id."""
